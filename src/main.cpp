@@ -5,14 +5,16 @@
 #include <ArduinoJson.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include <driver/gpio.h>
+#include <esp_sleep.h>
 #include <esp_system.h>
 
 class BleLogSerial {
  public:
   void begin(unsigned long) {
     NimBLEDevice::init("TDM2421-Logs");
-    NimBLEServer *server = NimBLEDevice::createServer();
-    NimBLEService *service = server->createService(
+    bleServer = NimBLEDevice::createServer();
+    NimBLEService *service = bleServer->createService(
         "6E400001-B5A3-F393-E0A9-E50E24DCCA9E");
     logCharacteristic = service->createCharacteristic(
         "6E400003-B5A3-F393-E0A9-E50E24DCCA9E",
@@ -25,10 +27,39 @@ class BleLogSerial {
     advertising->addServiceUUID(service->getUUID());
     advertising->enableScanResponse(true);
     advertising->start();
+    bleActive = true;
+    bleStartMillis = millis();
+  }
+
+  bool isActive() const {
+    return bleActive;
+  }
+
+  bool hasClient() const {
+    return bleActive && bleServer != nullptr && bleServer->getConnectedCount() > 0;
+  }
+
+  unsigned long startedAtMillis() const {
+    return bleStartMillis;
+  }
+
+  void shutdown() {
+    if (!bleActive) {
+      return;
+    }
+    bleActive = false;
+    logCharacteristic = nullptr;
+    bleServer = nullptr;
+    recentLog = "";
+    ::Serial.println("BLE: Tat Bluetooth de tiet kiem ac quy");
+    NimBLEDevice::deinit(true);
   }
 
   void println(const char *message) {
     ::Serial.println(message);
+    if (!bleActive) {
+      return;
+    }
     append(message);
     append("\r\n");
     publish();
@@ -44,11 +75,17 @@ class BleLogSerial {
 
   void print(const char *message) {
     ::Serial.print(message);
+    if (!bleActive) {
+      return;
+    }
     append(message);
     publish();
   }
 
   void heartbeat() {
+    if (!bleActive) {
+      return;
+    }
     println("BLE alive");
   }
 
@@ -65,11 +102,14 @@ class BleLogSerial {
   }
 
  private:
+  NimBLEServer *bleServer = nullptr;
   NimBLECharacteristic *logCharacteristic = nullptr;
   String recentLog;
+  bool bleActive = false;
+  unsigned long bleStartMillis = 0;
 
   void publish() {
-    if (logCharacteristic == nullptr) {
+    if (!bleActive || logCharacteristic == nullptr) {
       return;
     }
     logCharacteristic->setValue(recentLog.c_str());
@@ -146,11 +186,24 @@ bool lockRelayIsActive = false;
 bool lightRelayIsActive = false;
 bool modemReady = false;
 bool gpsAvailable = false;
+bool gpsPowered = false;
+bool serverWantsGps = false;
+bool modemSleepSupported = false;
+bool modemSleeping = false;
+unsigned long syncIntervalMs = 10000UL;
+unsigned long lockedSinceMillis = 0;
+unsigned long lastParkedGpsMillis = 0;
+bool parkedGpsWindowActive = false;
+unsigned long parkedGpsStartMillis = 0;
 unsigned long lastModemRetryMillis = 0;
 int consecutiveSyncFailures = 0;
 int consecutiveServerNotRented = 0;
 const unsigned long MODEM_RETRY_INTERVAL_MS = 30000UL;
 const unsigned long RELAY_STAGGER_DELAY_MS = 150UL;
+const unsigned long BLE_AUTO_OFF_MS = 300000UL;               // Tắt BLE sau 5 phút nếu không ai kết nối
+const unsigned long GPS_IDLE_SHUTOFF_MS = 180000UL;           // Tắt GPS sau 3 phút khi xe đang khóa
+const unsigned long PARKED_GPS_CHECK_INTERVAL_MS = 1800000UL; // Khi đậu ban ngày, kiểm tra GPS 30 phút/lần
+const unsigned long PARKED_GPS_WINDOW_MS = 120000UL;          // Mỗi lần kiểm tra đậu bật GPS tối đa 2 phút
 const int MAX_SYNC_FAILURES_BEFORE_RECONNECT = 3;
 const int MAX_SERVER_NOT_RENTED_BEFORE_LOCK = 3;
 const size_t MAX_HTTP_RESPONSE_BYTES = 4096;
@@ -249,7 +302,7 @@ void relayEffectsTask(void *) {
         digitalWrite(RELAY_SPEAKER_PIN, RELAY_INACTIVE);
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDelay(pdMS_TO_TICKS(speakerActive ? 10 : 200));
   }
 }
 
@@ -524,9 +577,124 @@ bool connectMobileData() {
   return false;
 }
 
+void wakeModem() {
+  digitalWrite(MODEM_DTR, LOW);
+  if (modemSleeping) {
+    modemSleeping = false;
+    vTaskDelay(pdMS_TO_TICKS(60));
+  }
+}
+
+void sleepModem() {
+  if (!modemReady || !modemSleepSupported) {
+    return;
+  }
+  digitalWrite(MODEM_DTR, HIGH);
+  modemSleeping = true;
+}
+
+void setGpsPower(bool enable) {
+  if (!modemReady || enable == gpsPowered) {
+    return;
+  }
+  wakeModem();
+  if (enable) {
+    String gpsStartResponse;
+    modem.sendAT("+QGPS=1");
+    int gpsStartStatus = modem.waitResponse(5000L, gpsStartResponse);
+    BleSerial.print("GPS bat: ");
+    BleSerial.print(gpsStartStatus);
+    BleSerial.print(" ");
+    BleSerial.println(gpsStartResponse);
+    gpsPowered = true;
+    gpsAvailable = true;
+  } else {
+    modem.sendAT("+QGPSEND");
+    modem.waitResponse(3000L);
+    gpsPowered = false;
+    BleSerial.println("GPS: Da tat de tiet kiem ac quy (xe dang khoa)");
+  }
+}
+
+void updateGpsPowerPolicy() {
+  if (!modemReady) {
+    return;
+  }
+  unsigned long now = millis();
+  if (isBikeUnlocked || serverWantsGps) {
+    parkedGpsWindowActive = false;
+    setGpsPower(true);
+    return;
+  }
+
+  // Giữ GPS bật 3 phút đầu sau khi khởi động/khóa xe để ghi nhận vị trí đậu.
+  if (static_cast<long>(now - lockedSinceMillis) < static_cast<long>(GPS_IDLE_SHUTOFF_MS)) {
+    setGpsPower(true);
+    return;
+  }
+
+  // Ban ngày khi xe đậu, định kỳ 30 phút bật GPS tối đa 2 phút để kiểm tra chống trộm.
+  if (!parkedGpsWindowActive &&
+      static_cast<long>(now - lastParkedGpsMillis) >=
+          static_cast<long>(PARKED_GPS_CHECK_INTERVAL_MS)) {
+    parkedGpsWindowActive = true;
+    parkedGpsStartMillis = now;
+    BleSerial.println("GPS: Bat tam thoi kiem tra vi tri xe dau dinh ky");
+    setGpsPower(true);
+    return;
+  }
+
+  if (parkedGpsWindowActive) {
+    if (static_cast<long>(now - parkedGpsStartMillis) >=
+        static_cast<long>(PARKED_GPS_WINDOW_MS)) {
+      parkedGpsWindowActive = false;
+      lastParkedGpsMillis = now;
+      setGpsPower(false);
+    }
+    return;
+  }
+
+  setGpsPower(false);
+}
+
+void enterNightDeepSleep(uint32_t sleepSeconds) {
+  BleSerial.print(">> CHE DO NGU DEM: Tat nguon 4G & Deep Sleep ");
+  BleSerial.print(static_cast<unsigned long>(sleepSeconds));
+  BleSerial.println(" s");
+
+  applyLockedState();
+  digitalWrite(RELAY_GEOFENCE_PIN, RELAY_INACTIVE);
+  digitalWrite(MCU_LED, LOW);
+
+  if (gpsPowered) {
+    wakeModem();
+    modem.sendAT("+QGPSEND");
+    modem.waitResponse(2000L);
+    gpsPowered = false;
+  }
+  client.stop();
+
+  // Cắt nguồn hoàn toàn module SIM EG800K qua GPIO2 (SIM-PWR-EN = LOW) và giữ trạng thái khi Deep Sleep.
+  digitalWrite(MODEM_DTR, LOW);
+  digitalWrite(MCU_SIM_EN_PIN, LOW);
+  gpio_hold_en(static_cast<gpio_num_t>(MCU_SIM_EN_PIN));
+  gpio_deep_sleep_hold_en();
+
+  BleSerial.shutdown();
+  Serial.flush();
+  delay(100);
+
+  uint64_t sleepUs = static_cast<uint64_t>(sleepSeconds) * 1000000ULL;
+  esp_sleep_enable_timer_wakeup(sleepUs);
+  esp_deep_sleep_start();
+}
+
 void setupModem() {
   modemReady = false;
   gpsAvailable = false;
+  gpsPowered = false;
+  modemSleepSupported = false;
+  modemSleeping = false;
   apnDetectedForCurrentSim = false;
   lastModemRetryMillis = millis();
   BleSerial.println("Dang khoi dong Modem Quectel EG800K...");
@@ -601,21 +769,21 @@ void setupModem() {
   }
   updateLocalRentalState();
 
-  String gpsStartResponse;
-  modem.sendAT("+QGPS=1");
-  int gpsStartStatus = modem.waitResponse(5000L, gpsStartResponse);
-  BleSerial.print("GPS start: ");
-  BleSerial.print(gpsStartStatus);
-  BleSerial.print(" ");
-  BleSerial.println(gpsStartResponse);
-  gpsAvailable = true;
-  if (gpsStartStatus != 1) {
-    BleSerial.println("Canh bao: QGPS tra ve status khac OK, van thu QGPSLOC");
-  }
+  // Bật chế độ ngủ qua chân DTR (GPIO0) cho EG800K để tiết kiệm pin giữa các lần đồng bộ.
+  modem.sendAT("+QSCLK=1");
+  modemSleepSupported = (modem.waitResponse(2000L) == 1);
+  BleSerial.print("Modem DTR sleep (QSCLK=1): ");
+  BleSerial.println(modemSleepSupported ? "BAT" : "KHONG HO TRO");
+
   modemReady = true;
+  gpsAvailable = true;
   consecutiveSyncFailures = 0;
+  // Bật GPS ban đầu nếu đang thuê hoặc trong cửa sổ 3 phút đầu ghi nhận vị trí đậu.
+  updateGpsPowerPolicy();
+  // Tắt đèn LED onboard ESP32 sau khi khởi động xong để tiết kiệm pin.
+  digitalWrite(MCU_LED, LOW);
   // Đồng bộ ngay ở vòng lặp đầu tiên sau khi có 4G.
-  lastSyncMillis = millis() - 10001UL;
+  lastSyncMillis = millis() - syncIntervalMs - 1UL;
   BleSerial.println(">> Da ket noi Internet 4G thanh cong!");
 }
 
@@ -771,11 +939,92 @@ bool parseGpsCoordinate(String token, double &coordinate) {
   return true;
 }
 
+void applyGeofenceState(bool inside) {
+  BleSerial.print("Geofence: ");
+  BleSerial.println(inside ? "TRONG VUNG" : "NGOAI VUNG");
+  if (!inside) {
+    geofenceBlocked = true;
+    setLockRelay(false);
+    setLightRelay(false);
+    digitalWrite(RELAY_GEOFENCE_PIN, RELAY_ACTIVE);
+    BleSerial.println(">> CANH BAO: XE RA NGOAI VUNG AN TOAN");
+  } else {
+    geofenceBlocked = false;
+    digitalWrite(RELAY_GEOFENCE_PIN, RELAY_INACTIVE);
+    if (isBikeUnlocked) {
+      applyActiveRelays();
+    }
+  }
+}
+
+bool readGpsCoordinates(double &latitude, double &longitude) {
+  if (!gpsPowered) {
+    return false;
+  }
+  String gpsResponse;
+  modem.sendAT("+QGPSLOC=0");
+  int gpsStatus = modem.waitResponse(3000L, gpsResponse);
+  int locationStart = gpsResponse.indexOf("+QGPSLOC:");
+  if (gpsStatus != 1 && locationStart < 0) {
+    return false;
+  }
+  if (locationStart < 0) {
+    return false;
+  }
+  String location = gpsResponse.substring(locationStart + 9);
+  String fields[12];
+  int fieldCount = 0;
+  int fieldStart = 0;
+  while (fieldCount < 12) {
+    int comma = location.indexOf(',', fieldStart);
+    if (comma < 0) {
+      fields[fieldCount++] = location.substring(fieldStart);
+      break;
+    }
+    fields[fieldCount++] = location.substring(fieldStart, comma);
+    fieldStart = comma + 1;
+  }
+  if (fieldCount < 3) {
+    return false;
+  }
+
+  fields[1].trim();
+  fields[2].trim();
+  if (!parseGpsCoordinate(fields[1], latitude) ||
+      !parseGpsCoordinate(fields[2], longitude)) {
+    return false;
+  }
+  if (latitude == 0.0 && longitude == 0.0) {
+    return false;
+  }
+  return true;
+}
+
 bool syncWithServer() {
+  wakeModem();
+
+  double gpsLat = 0.0;
+  double gpsLon = 0.0;
+  bool hasGpsFix = readGpsCoordinates(gpsLat, gpsLon);
+
   String path = String(server_base_path) + bike_id + "/";
+  String query;
   String sentPiggybackAck = pendingAckCommandId;
   if (sentPiggybackAck.length() > 0) {
-    path += "?ack=" + sentPiggybackAck;
+    query += "ack=" + sentPiggybackAck;
+  }
+  if (hasGpsFix) {
+    if (query.length() > 0) {
+      query += "&";
+    }
+    query += "lat=" + String(gpsLat, 6) + "&lon=" + String(gpsLon, 6);
+    BleSerial.print("GPS gop sync: ");
+    BleSerial.print(String(gpsLat, 6));
+    BleSerial.print(",");
+    BleSerial.println(String(gpsLon, 6));
+  }
+  if (query.length() > 0) {
+    path += "?" + query;
   }
 
   BleSerial.println("Dang dong bo voi server qua HTTPS...");
@@ -786,6 +1035,7 @@ bool syncWithServer() {
     modem.waitResponse(5000L, sslState);
     BleSerial.print("Trang thai SSL: ");
     BleSerial.println(sslState);
+    sleepModem();
     return false;
   }
 
@@ -800,6 +1050,7 @@ bool syncWithServer() {
   String response;
   if (!readServerResponse(response)) {
     BleSerial.println("Loi: Phan hoi server khong hop le");
+    sleepModem();
     return false;
   }
 
@@ -811,6 +1062,7 @@ bool syncWithServer() {
     if (headerEpoch != 0) {
       onEpochSynced(headerEpoch);
     }
+    sleepModem();
     return false;
   }
 
@@ -827,6 +1079,7 @@ bool syncWithServer() {
     if (headerEpoch != 0) {
       onEpochSynced(headerEpoch);
     }
+    sleepModem();
     return false;
   }
 
@@ -1022,6 +1275,54 @@ bool syncWithServer() {
       }
     }
   }
+
+  // Xử lý kết quả Geofence gộp chung trong /api/sync/ (không cần mở kết nối HTTPS thứ 2).
+  if (hasGpsFix && doc["gps_updated"].is<bool>() && doc["gps_updated"].as<bool>() &&
+      doc["geofence_inside"].is<bool>()) {
+    applyGeofenceState(doc["geofence_inside"].as<bool>());
+    if (parkedGpsWindowActive) {
+      parkedGpsWindowActive = false;
+      lastParkedGpsMillis = millis();
+    }
+  }
+
+  // Cập nhật chu kỳ đồng bộ và cấu hình GPS từ server Django.
+  if (doc["sync_interval"].is<int>() || doc["sync_interval"].is<long>()) {
+    long intervalSec = doc["sync_interval"].as<long>();
+    if (intervalSec < 5) intervalSec = 5;
+    if (intervalSec > 60) intervalSec = 60;
+    syncIntervalMs = static_cast<unsigned long>(intervalSec) * 1000UL;
+  }
+  if (doc["gps_enabled"].is<bool>()) {
+    serverWantsGps = doc["gps_enabled"].as<bool>();
+  }
+
+  // Ghi nhận thời điểm chuyển sang trạng thái khóa để tắt GPS sau 3 phút.
+  if (!isBikeUnlocked && lockedSinceMillis == 0) {
+    lockedSinceMillis = millis();
+  } else if (isBikeUnlocked) {
+    lockedSinceMillis = 0;
+  }
+
+  // Kiểm tra chế độ ngủ đêm (Deep Sleep) do admin cấu hình trên server.
+  long requestedSleepSec = 0;
+  if (doc["sleep_seconds"].is<int>() || doc["sleep_seconds"].is<long>()) {
+    requestedSleepSec = doc["sleep_seconds"].as<long>();
+  }
+  if (requestedSleepSec >= 60 &&
+      !isBikeUnlocked &&
+      !speakerActive &&
+      !findSirenEnabled &&
+      cmd == "NONE" &&
+      pendingAckCommandId.length() == 0) {
+    if (requestedSleepSec > 3600) {
+      requestedSleepSec = 3600;
+    }
+    enterNightDeepSleep(static_cast<uint32_t>(requestedSleepSec));
+  }
+
+  updateGpsPowerPolicy();
+  sleepModem();
   return true;
 }
 
@@ -1147,6 +1448,12 @@ void sendGpsUpdate() {
 }
 
 void setup() {
+  // Nhả khóa giữ mức GPIO sau khi thức dậy từ Deep Sleep ban đêm.
+  gpio_deep_sleep_hold_dis();
+  gpio_hold_dis(static_cast<gpio_num_t>(MCU_SIM_EN_PIN));
+  // Hạ xung CPU xuống 80MHz (APB vẫn giữ 80MHz, UART0/BLE/USB hoạt động bình thường).
+  setCpuFrequencyMhz(80);
+
   Serial.begin(115200);
   BleSerial.begin(115200);
   delay(10);
@@ -1178,6 +1485,10 @@ void setup() {
     BleSerial.println("Loi: Khong mo duoc NVS 'rental'; phien thue se khong duoc luu");
   }
   restoreRentalState();
+  if (!isBikeUnlocked) {
+    lockedSinceMillis = millis();
+    lastParkedGpsMillis = millis();
+  }
 
   // Kết nối 4G để gọi API HTTPS
   setupModem();
@@ -1204,6 +1515,7 @@ void updateLocalRentalState() {
     geofenceBlocked = false;
     lightEnabled = false;
     secondGuidanceTriggered = false;
+    lockedSinceMillis = millis();
     applyLockedState();
     digitalWrite(RELAY_GEOFENCE_PIN, RELAY_INACTIVE);
     clearRentalState();
@@ -1220,9 +1532,16 @@ void updateLocalRentalState() {
 }
 
 void loop() {
-  if (static_cast<long>(millis() - lastBleHeartbeatMillis) >= 5000) {
-    lastBleHeartbeatMillis = millis();
-    BleSerial.heartbeat();
+  if (BleSerial.isActive()) {
+    if (static_cast<long>(millis() - lastBleHeartbeatMillis) >= 5000) {
+      lastBleHeartbeatMillis = millis();
+      BleSerial.heartbeat();
+    }
+    if (!BleSerial.hasClient() &&
+        static_cast<long>(millis() - BleSerial.startedAtMillis()) >=
+            static_cast<long>(BLE_AUTO_OFF_MS)) {
+      BleSerial.shutdown();
+    }
   }
 
   updateLocalRentalState();
@@ -1234,11 +1553,12 @@ void loop() {
       BleSerial.println("Modem chua san sang: thu ket noi lai 4G...");
       setupModem();
     }
+    vTaskDelay(pdMS_TO_TICKS(50));
     return;
   }
 
-  // Lấy lệnh từ server mỗi 10 giây
-  if (static_cast<long>(millis() - lastSyncMillis) > 10000) {
+  // Đồng bộ lệnh + GPS gộp chung trong 1 kết nối HTTPS theo chu kỳ server quy định
+  if (static_cast<long>(millis() - lastSyncMillis) >= static_cast<long>(syncIntervalMs)) {
     lastSyncMillis = millis();
     if (syncWithServer()) {
       consecutiveSyncFailures = 0;
@@ -1246,19 +1566,21 @@ void loop() {
       ++consecutiveSyncFailures;
       if (consecutiveSyncFailures >= MAX_SYNC_FAILURES_BEFORE_RECONNECT) {
         BleSerial.println("Canh bao: Dong bo HTTPS loi nhieu lan, thu ket noi lai GPRS...");
+        wakeModem();
         if (!connectMobileData() ||
             consecutiveSyncFailures >= MAX_SYNC_FAILURES_BEFORE_RECONNECT * 2) {
           BleSerial.println("Loi: GPRS khong phuc hoi, dat lai trang thai modem de khoi dong lai");
           modemReady = false;
           gpsAvailable = false;
+          gpsPowered = false;
           consecutiveSyncFailures = 0;
           lastModemRetryMillis = millis();
+          vTaskDelay(pdMS_TO_TICKS(50));
           return;
         }
+        sleepModem();
       }
     }
-    if (modemReady && gpsAvailable) {
-      sendGpsUpdate();
-    }
   }
+  vTaskDelay(pdMS_TO_TICKS(50));
 }

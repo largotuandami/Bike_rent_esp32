@@ -48,7 +48,7 @@ Theo Schematic HW Rev 2.0 / 2.1 (Trang 2 & 3):
 
 | Chân ESP32-C3 | Kết nối nội bộ trên TDM2421 | Chức năng & Quy tắc điều khiển bắt buộc |
 | :--- | :--- | :--- |
-| **`GPIO0` (`IO0`)** | `SIM-DTR` | Chân DTR điều khiển chế độ thức/ngủ của EG800K. Đặt `OUTPUT` mức `LOW` để giữ modem hoạt động. **Cấm dùng cho ngoại vi khác.** |
+| **`GPIO0` (`IO0`)** | `SIM-DTR` | Chân DTR điều khiển chế độ thức/ngủ của EG800K (`AT+QSCLK=1`). Đặt `LOW` khi giao tiếp AT/HTTPS (`wakeModem()`) và `HIGH` khi rảnh giữa các nhịp sync (`sleepModem()`). **Cấm dùng cho ngoại vi khác.** |
 | **`GPIO2` (`IO2`)** | `SIM-PWR-EN` | **Chân BẬT/TẮT nguồn nuôi module SIM** (`set LOW to OFF`).<br>• **Quan trọng:** Trên Rev 2.0/2.1, chân `PWRKEY` của EG800K đã được nối cố định xuống `GND` qua trở `R13 (33R)` để tự bật khi có nguồn. `GPIO2` là chân **Enable nguồn (`SIM-PWR-EN`)**, **KHÔNG PHẢI** chân nhấn nhả `PWRKEY`!<br>• Để **BẬT** module SIM (khi dùng nguồn VIN/USB): Xuất mức **`HIGH`** và **phải giữ nguyên mức `HIGH` suốt thời gian hoạt động**.<br>• Để **TẮT** nguồn module SIM: Xuất mức **`LOW`**.<br>• Để **Reset cứng** module SIM: Kéo `LOW` (`500–1000ms`), sau đó kéo lên **`HIGH`**, giữ nguyên `HIGH` và chờ `5000–8000ms` cho modem khởi động xong trước khi gửi lệnh AT.<br>• *(Lưu ý lịch sử HW: Bản Rev 1.x cũ dùng IO9 cho SIM-PWR-EN, từ Rev 2.0/2.1 đã chuyển sang **IO2**).* |
 | **`GPIO21` (`TXD`)** | `SIM RX` (`UART-RX`) | Chân TX của `UART0` nối tới chân nhận dữ liệu của EG800K. |
 | **`GPIO20` (`RXD`)** | `SIM TX` (`UART-TX`) | Chân RX của `UART0` nối tới chân truyền dữ liệu của EG800K. |
@@ -137,6 +137,11 @@ Theo tài liệu kỹ thuật hãng (Trang 4, 5, 6):
 - Chỉ tin cậy `is_rented == false` từ `/api/sync/` khi HTTP status là `200` và JSON có đủ khóa `is_rented`, `remaining_seconds`.
 - Mỗi lệnh từ server phải có `command_id`; ESP32 lưu `lastHandledCommandId` chống chạy lặp lệnh và gửi `?ack=<command_id>` (tự gửi kèm ở lần sync kế tiếp nếu gói ACK bị rớt).
 - Giờ UTC thật lấy từ `server_epoch` trong JSON `/api/sync/` (dự phòng header `Date` qua `parseHttpDate()`). Checkpoint `remain` mỗi `RENTAL_SAVE_INTERVAL_MS` (60 s).
+- **Chế độ tiết kiệm ắc quy (3 mức):**
+  - Gộp GPS vào `/api/sync/<bike_id>/?lat=...&lon=...` để chỉ mở 1 kết nối HTTPS mỗi nhịp.
+  - Chỉ bật GPS (`AT+QGPS=1`) khi đang thuê, khi server bật `gps_enabled`, trong 3 phút đầu sau khi khóa, hoặc kiểm tra định kỳ 30 phút/lần ban ngày; còn lại tắt bằng `AT+QGPSEND`.
+  - Tắt BLE tự động sau 5 phút nếu không có client kết nối, hạ CPU xuống 80MHz, tắt `MCU_LED` sau khi khởi động xong, dùng `AT+QSCLK=1` + `GPIO0` (`MODEM_DTR`) cho modem ngủ giữa các nhịp sync.
+  - Khi server trả `sleep_seconds >= 60` trong khung giờ ngủ đêm (chỉ khi xe đang khóa và không còn lệnh/ACK chờ): tắt GPS, kéo `GPIO2 = LOW` + `gpio_hold_en(GPIO_NUM_2)` + `gpio_deep_sleep_hold_en()` rồi vào `esp_deep_sleep_start()`. Khi thức dậy ở đầu `setup()` bắt buộc gọi `gpio_deep_sleep_hold_dis()` và `gpio_hold_dis(GPIO_NUM_2)`.
 
 ---
 
