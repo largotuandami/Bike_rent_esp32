@@ -4,6 +4,8 @@
 #include <TinyGSM.h>
 #include <ArduinoJson.h>
 #include <NimBLEDevice.h>
+#include <Preferences.h>
+#include <esp_system.h>
 
 class BleLogSerial {
  public:
@@ -86,26 +88,39 @@ BleLogSerial BleSerial;
 
 // --- CẤU HÌNH PHẦN CỨNG ---
 #define simSerial Serial0
-#define MCU_SIM_BAUDRATE 115200
 #define MCU_SIM_TX_PIN 21
 #define MCU_SIM_RX_PIN 20
 #define MCU_SIM_EN_PIN 2
 #define MCU_LED 10
 #define MODEM_DTR 0
 
-#define RELAY_POWER_PIN   4    // Relay 1: Đóng/ngắt điện xe
-#define RELAY_LIGHT_PIN   5    // Relay 2: Nháy đèn
-#define RELAY_WHEEL_PIN   6    // Relay 3: Khóa bánh sau
-#define RELAY_SPEAKER_PIN 7    // Relay 4: Loa cảnh báo geofence
-#define BATTERY_PIN        1   // ADC dự phòng theo bảng TDM2421
+#define RELAY_LOCK_PIN    4    // Relay 1: Khóa/nguồn xe trong thời gian thuê
+#define RELAY_LIGHT_PIN   5    // Relay 2: Đèn xe
+#define RELAY_SPEAKER_PIN 6    // Relay 3: Loa hướng dẫn
+#define RELAY_GEOFENCE_PIN 7   // Relay 4: Cảnh báo ngoài vùng an toàn
 
 #define RELAY_ACTIVE      HIGH // Relay kích mức cao
 #define RELAY_INACTIVE    LOW
 
-// --- CẤU HÌNH MẠNG VIETTEL ---
-const char apn[]      = "v-internet";
-const char gprsUser[] = "";
-const char gprsPass[] = "";
+// --- CẤU HÌNH TỰ NHẬN MỌI SIM VIỆT NAM (Viettel, Vina, Mobi, iTel, Wintel, Vietnamobile...) ---
+struct ApnProfile {
+  const char* apn;
+  const char* user;
+  const char* pass;
+};
+
+const ApnProfile kApnProfiles[] = {
+    {"v-internet", "", ""},      // 0: Viettel (45204)
+    {"e-connect", "", ""},       // 1: Viettel SIM Data chuyên dụng
+    {"m9-itelecom", "", ""},     // 2: iTel (45208 / MVNO hạ tầng VNPT)
+    {"m9-wintel", "", ""},       // 3: Wintel / Reddi (45209 / MVNO hạ tầng VNPT)
+    {"m3-world", "mms", "mms"},  // 4: VinaPhone (45202) & dự phòng cho iTel/Wintel
+    {"m-wap", "mms", "mms"},     // 5: MobiFone / Local (45201)
+    {"internet", "", ""},        // 6: Vietnamobile (45205)
+    {"", "", ""},                // 7: Tự động nhận APN từ nhà mạng
+};
+size_t activeApnIndex = 0;
+bool apnDetectedForCurrentSim = false;
 
 // --- CẤU HÌNH SERVER ---
 const char* server_host = "www.tramsac.asia";
@@ -121,92 +136,409 @@ unsigned long lastSyncMillis = 0;
 unsigned long lastBleHeartbeatMillis = 0;
 bool isBikeUnlocked = false;
 unsigned long rentalEndTime = 0;
-bool warningTriggered = false;
-volatile unsigned long flashNextMillis = 0;
-volatile int flashesRemaining = 0;
-volatile bool flashOn = false;
-volatile bool speakerPending = false;
-volatile unsigned long speakerOnMillis = 0;
-TaskHandle_t relayEffectsTaskHandle = nullptr;
-bool geofenceAlarmActive = false;
+bool secondGuidanceTriggered = false;
+volatile bool speakerActive = false;
+volatile unsigned long speakerOffMillis = 0;
+bool findSirenEnabled = false;
+bool geofenceBlocked = false;
+bool lightEnabled = false;
+bool lockRelayIsActive = false;
+bool lightRelayIsActive = false;
 bool modemReady = false;
 bool gpsAvailable = false;
+unsigned long lastModemRetryMillis = 0;
+int consecutiveSyncFailures = 0;
+int consecutiveServerNotRented = 0;
+const unsigned long MODEM_RETRY_INTERVAL_MS = 30000UL;
+const unsigned long RELAY_STAGGER_DELAY_MS = 150UL;
+const int MAX_SYNC_FAILURES_BEFORE_RECONNECT = 3;
+const int MAX_SERVER_NOT_RENTED_BEFORE_LOCK = 3;
+const size_t MAX_HTTP_RESPONSE_BYTES = 4096;
+
+// --- LƯU PHIÊN THUÊ VÀO NVS (chống mất phiên khi mất nguồn/reset) ---
+// rentalEndEpoch: thời điểm hết thuê theo giờ UTC thật (giây), 0 = chưa biết.
+// remain: số giây còn lại tại lần checkpoint gần nhất (dự phòng khi chưa có giờ).
+Preferences rentalStore;
+bool rentalStoreReady = false;
+uint32_t rentalEndEpoch = 0;
+bool rentalNeedsClockCheck = false;   // Phiên khôi phục sau reset, chờ đối chiếu giờ thật
+unsigned long lastRentalSaveMillis = 0;
+const unsigned long RENTAL_SAVE_INTERVAL_MS = 60000UL;
+const uint32_t MIN_VALID_EPOCH = 1700000000UL;  // Bỏ qua giờ sai (trước 11/2023)
+String lastHandledCommandId;
+String pendingAckCommandId;
+
+// Đồng hồ UTC lấy từ server HTTPS (JSON server_epoch hoặc header Date).
+uint32_t syncedEpoch = 0;
+unsigned long syncedEpochMillis = 0;
 
 void triggerRentalWarningIfDue();
+void updateLocalRentalState();
 
-void setLightRelay(bool on) {
-  digitalWrite(RELAY_LIGHT_PIN, on ? RELAY_ACTIVE : RELAY_INACTIVE);
+bool hasEpoch() {
+  return syncedEpoch != 0;
 }
 
-void stopFlashes();
+uint32_t currentEpoch() {
+  return syncedEpoch + (millis() - syncedEpochMillis) / 1000UL;
+}
 
-void startFlashes(int count) {
-  if (count <= 0) {
-    stopFlashes();
+unsigned long rentalRemainingMs() {
+  long remaining = static_cast<long>(rentalEndTime - millis());
+  return remaining > 0 ? static_cast<unsigned long>(remaining) : 0UL;
+}
+
+void saveLastHandledCommandId(const String &cmdId) {
+  if (cmdId.length() == 0 || cmdId == lastHandledCommandId) {
     return;
   }
-  flashOn = true;
-  flashesRemaining = (count * 2) - 1;
-  flashNextMillis = millis() + 500;
-  setLightRelay(true);
+  lastHandledCommandId = cmdId;
+  if (rentalStoreReady) {
+    rentalStore.putString("cmdid", lastHandledCommandId);
+  }
 }
 
-void stopFlashes() {
-  flashesRemaining = 0;
-  flashOn = false;
-  setLightRelay(false);
+void savePendingAckCommandId(const String &cmdId) {
+  if (pendingAckCommandId == cmdId) {
+    return;
+  }
+  pendingAckCommandId = cmdId;
+  if (rentalStoreReady) {
+    rentalStore.putString("pack", pendingAckCommandId);
+  }
 }
 
-void scheduleSpeakerOn() {
-  speakerPending = true;
-  speakerOnMillis = millis() + 5000;
-  digitalWrite(RELAY_SPEAKER_PIN, RELAY_INACTIVE);
+void clearPendingAckCommandId() {
+  savePendingAckCommandId("");
+}
+
+void saveRentalState() {
+  if (!rentalStoreReady) {
+    return;
+  }
+  lastRentalSaveMillis = millis();
+  if (!isBikeUnlocked) {
+    rentalStore.putBool("active", false);
+    return;
+  }
+  rentalStore.putULong("remain", rentalRemainingMs() / 1000UL);
+  rentalStore.putULong("end", rentalEndEpoch);
+  rentalStore.putBool("light", lightEnabled);
+  rentalStore.putBool("active", true);
+}
+
+void clearRentalState() {
+  rentalEndEpoch = 0;
+  rentalNeedsClockCheck = false;
+  saveRentalState();
+}
+
+void startSpeaker(unsigned long duration) {
+  speakerActive = true;
+  speakerOffMillis = millis() + duration;
+  digitalWrite(RELAY_SPEAKER_PIN, RELAY_ACTIVE);
 }
 
 void relayEffectsTask(void *) {
   for (;;) {
     unsigned long now = millis();
-    if (flashesRemaining > 0 &&
-        static_cast<long>(now - flashNextMillis) >= 0) {
-      flashOn = !flashOn;
-      setLightRelay(flashOn);
-      flashNextMillis = now + 500;
-      --flashesRemaining;
-    } else if (flashesRemaining <= 0) {
-      if (flashOn) {
-        flashOn = false;
+    if (speakerActive &&
+        static_cast<long>(now - speakerOffMillis) >= 0) {
+      speakerActive = false;
+      if (!findSirenEnabled) {
+        digitalWrite(RELAY_SPEAKER_PIN, RELAY_INACTIVE);
       }
-      setLightRelay(false);
-    }
-
-    if (speakerPending &&
-        static_cast<long>(now - speakerOnMillis) >= 0) {
-      speakerPending = false;
-      digitalWrite(RELAY_SPEAKER_PIN, RELAY_ACTIVE);
     }
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 
+void setLockRelay(bool active) {
+  lockRelayIsActive = active;
+  digitalWrite(RELAY_LOCK_PIN, active ? RELAY_ACTIVE : RELAY_INACTIVE);
+}
+
+void setLightRelay(bool active) {
+  lightRelayIsActive = active;
+  digitalWrite(RELAY_LIGHT_PIN, active ? RELAY_ACTIVE : RELAY_INACTIVE);
+}
+
 void applyLockedState() {
-  stopFlashes();
-  speakerPending = false;
-  digitalWrite(RELAY_POWER_PIN, RELAY_INACTIVE);
+  speakerActive = false;
+  findSirenEnabled = false;
+  setLockRelay(false);
+  setLightRelay(false);
   digitalWrite(RELAY_SPEAKER_PIN, RELAY_INACTIVE);
-  digitalWrite(RELAY_WHEEL_PIN, RELAY_ACTIVE);
+}
+
+void applyActiveRelays() {
+  if (!isBikeUnlocked) {
+    applyLockedState();
+    return;
+  }
+  if (geofenceBlocked) {
+    setLockRelay(false);
+    setLightRelay(false);
+    digitalWrite(RELAY_GEOFENCE_PIN, RELAY_ACTIVE);
+    return;
+  }
+  digitalWrite(RELAY_GEOFENCE_PIN, RELAY_INACTIVE);
+  bool turningOnLock = !lockRelayIsActive;
+  setLockRelay(true);
+  if (lightEnabled) {
+    bool turningOnLight = !lightRelayIsActive;
+    if (turningOnLock && turningOnLight) {
+      vTaskDelay(pdMS_TO_TICKS(RELAY_STAGGER_DELAY_MS));
+    }
+    setLightRelay(true);
+  } else {
+    setLightRelay(false);
+  }
+}
+
+void waitWithLocalTasks(unsigned long durationMs) {
+  unsigned long deadline = millis() + durationMs;
+  while (static_cast<long>(millis() - deadline) < 0) {
+    updateLocalRentalState();
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+// Khôi phục phiên thuê đã lưu ngay khi khởi động, TRƯỚC khi chờ modem (~1 phút),
+// để khách đang thuê không bị khóa xe khi ESP32 mất nguồn/reset.
+void restoreRentalState() {
+  if (!rentalStoreReady) {
+    return;
+  }
+  lastHandledCommandId = rentalStore.getString("cmdid", "");
+  pendingAckCommandId = rentalStore.getString("pack", "");
+  if (!rentalStore.getBool("active", false)) {
+    BleSerial.println("NVS: Khong co phien thue dang hoat dong");
+    return;
+  }
+  uint32_t remainSec = rentalStore.getULong("remain", 0);
+  rentalEndEpoch = rentalStore.getULong("end", 0);
+  if (remainSec == 0) {
+    BleSerial.println("NVS: Phien thue da het gio truoc khi mat nguon");
+    clearRentalState();
+    return;
+  }
+
+  // Tạm tính theo số giây còn lại ở checkpoint cuối; sẽ hiệu chỉnh lại theo
+  // trạng thái/giờ UTC thật từ server ở lần đồng bộ đầu tiên.
+  isBikeUnlocked = true;
+  geofenceBlocked = false;
+  lightEnabled = rentalStore.getBool("light", true);
+  rentalEndTime = millis() + remainSec * 1000UL;
+  rentalNeedsClockCheck = true;
+  secondGuidanceTriggered = false;
+  applyActiveRelays();
+  BleSerial.print(">> NVS: KHOI PHUC PHIEN THUE SAU RESET, CON (tam tinh) ");
+  BleSerial.print(static_cast<unsigned long>(remainSec));
+  BleSerial.println(" s");
+}
+
+// Gọi khi nhận được giờ UTC hợp lệ (và chưa có trạng thái server trực tiếp).
+void onEpochSynced(uint32_t epoch) {
+  if (epoch < MIN_VALID_EPOCH) {
+    return;
+  }
+  syncedEpoch = epoch;
+  syncedEpochMillis = millis();
+  if (!isBikeUnlocked) {
+    rentalNeedsClockCheck = false;
+    return;
+  }
+
+  if (rentalNeedsClockCheck && rentalEndEpoch != 0) {
+    long remainSec = static_cast<long>(rentalEndEpoch - epoch);
+    rentalNeedsClockCheck = false;
+    if (remainSec <= 0) {
+      consecutiveServerNotRented = 0;
+      isBikeUnlocked = false;
+      geofenceBlocked = false;
+      lightEnabled = false;
+      secondGuidanceTriggered = false;
+      applyLockedState();
+      digitalWrite(RELAY_GEOFENCE_PIN, RELAY_INACTIVE);
+      clearRentalState();
+      BleSerial.println(">> DONG BO GIO: PHIEN THUE DA HET TRONG LUC MAT NGUON, KHOA XE");
+      return;
+    }
+    rentalEndTime = millis() + static_cast<unsigned long>(remainSec) * 1000UL;
+    if (remainSec > 120) {
+      secondGuidanceTriggered = false;
+    }
+    BleSerial.print(">> DONG BO GIO: PHIEN THUE CON ");
+    BleSerial.print(static_cast<unsigned long>(remainSec));
+    BleSerial.println(" s");
+    saveRentalState();
+  } else if (rentalEndEpoch == 0) {
+    // Phiên được mở trước khi có giờ thật: chốt mốc hết giờ tuyệt đối ngay.
+    rentalEndEpoch = epoch + rentalRemainingMs() / 1000UL;
+    rentalNeedsClockCheck = false;
+    saveRentalState();
+  }
+}
+
+int parseHttpStatusCode(const String &response) {
+  int lineEnd = response.indexOf("\r\n");
+  if (lineEnd < 0) {
+    return 0;
+  }
+  String statusLine = response.substring(0, lineEnd);
+  int firstSpace = statusLine.indexOf(' ');
+  if (firstSpace < 0) {
+    return 0;
+  }
+  return statusLine.substring(firstSpace + 1).toInt();
+}
+
+long daysFromCivil(int year, int month, int day) {
+  year -= month <= 2 ? 1 : 0;
+  const int era = (year >= 0 ? year : year - 399) / 400;
+  const int yoe = year - era * 400;
+  const int doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+  const int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return static_cast<long>(era) * 146097L + doe - 719468L;
+}
+
+// Đọc header "Date: Sun, 23 Nov 2026 09:26:57 GMT" và trả về epoch UTC (0 nếu lỗi).
+uint32_t parseHttpDate(const String &response) {
+  int headerEnd = response.indexOf("\r\n\r\n");
+  if (headerEnd < 0) {
+    return 0;
+  }
+  String headers = response.substring(0, headerEnd);
+  headers.toLowerCase();
+  int pos = headers.indexOf("\r\ndate:");
+  if (pos < 0) {
+    return 0;
+  }
+  int valueStart = pos + 7;
+  int lineEnd = response.indexOf("\r\n", valueStart);
+  if (lineEnd < 0 || lineEnd > headerEnd) {
+    lineEnd = headerEnd;
+  }
+  String value = response.substring(valueStart, lineEnd);
+  value.trim();
+
+  int day = 0, year = 0, hour = 0, minute = 0, second = 0;
+  char monthName[4] = {0};
+  if (sscanf(value.c_str(), "%*3s, %d %3s %d %d:%d:%d",
+             &day, monthName, &year, &hour, &minute, &second) != 6) {
+    return 0;
+  }
+  static const char *months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  const char *found = strstr(months, monthName);
+  if (found == nullptr || ((found - months) % 3) != 0) {
+    return 0;
+  }
+  int month = static_cast<int>((found - months) / 3) + 1;
+  if (day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) {
+    return 0;
+  }
+  long days = daysFromCivil(year, month, day);
+  long long epoch = static_cast<long long>(days) * 86400LL +
+                    hour * 3600L + minute * 60L + second;
+  if (epoch < MIN_VALID_EPOCH || epoch > 0xFFFFFFFFLL) {
+    return 0;
+  }
+  return static_cast<uint32_t>(epoch);
+}
+
+void detectPreferredApnFromSim() {
+  String op = modem.getOperator();
+  String opLower = op;
+  opLower.toLowerCase();
+
+  String imsi = modem.getIMSI();
+  imsi.trim();
+  String plmn = imsi.length() >= 5 ? imsi.substring(0, 5) : "";
+
+  size_t detected = activeApnIndex;
+  bool matched = true;
+  if (opLower.indexOf("itel") >= 0) {
+    detected = 2;  // m9-itelecom
+  } else if (opLower.indexOf("wintel") >= 0 || opLower.indexOf("reddi") >= 0) {
+    detected = 3;  // m9-wintel
+  } else if (opLower.indexOf("viettel") >= 0) {
+    detected = 0;  // v-internet
+  } else if (opLower.indexOf("vina") >= 0) {
+    detected = 4;  // m3-world
+  } else if (opLower.indexOf("mobi") >= 0 || opLower.indexOf("local") >= 0) {
+    detected = 5;  // m-wap
+  } else if (opLower.indexOf("vietnamobile") >= 0 || opLower.indexOf("vnm") >= 0) {
+    detected = 6;  // internet
+  } else if (plmn == "45204") {
+    detected = 0;  // Viettel
+  } else if (plmn == "45208") {
+    detected = 2;  // iTel
+  } else if (plmn == "45209") {
+    detected = 3;  // Wintel
+  } else if (plmn == "45202") {
+    detected = 4;  // VinaPhone
+  } else if (plmn == "45201") {
+    detected = 5;  // MobiFone / Local
+  } else if (plmn == "45205") {
+    detected = 6;  // Vietnamobile
+  } else {
+    matched = false;
+  }
+
+  activeApnIndex = detected;
+  apnDetectedForCurrentSim = true;
+
+  BleSerial.print("SIM mang: ");
+  BleSerial.print(op.length() > 0 ? op : "(chua ro)");
+  BleSerial.print(" | PLMN: ");
+  BleSerial.print(plmn.length() > 0 ? plmn : "N/A");
+  BleSerial.print(" -> uu tien APN: ");
+  BleSerial.println(matched ? kApnProfiles[activeApnIndex].apn : "(tu do)");
+}
+
+bool connectMobileData() {
+  if (!apnDetectedForCurrentSim) {
+    detectPreferredApnFromSim();
+  }
+  const size_t profileCount = sizeof(kApnProfiles) / sizeof(kApnProfiles[0]);
+  for (size_t offset = 0; offset < profileCount; ++offset) {
+    size_t idx = (activeApnIndex + offset) % profileCount;
+    const ApnProfile& profile = kApnProfiles[idx];
+
+    BleSerial.print("Dang kich hoat Data 4G voi APN: ");
+    BleSerial.println(profile.apn[0] ? profile.apn : "(auto)");
+
+    // Cấu hình APN trực tiếp cho EG800K.
+    modem.sendAT(String("+CGDCONT=1,\"IP\",\"") + profile.apn + "\"");
+    modem.waitResponse();
+
+    if (modem.gprsConnect(profile.apn, profile.user, profile.pass)) {
+      activeApnIndex = idx;
+      return true;
+    }
+
+    BleSerial.println("Loi: Ket noi Data voi APN nay that bai, thu APN du phong...");
+    waitWithLocalTasks(2000);
+  }
+  return false;
 }
 
 void setupModem() {
+  modemReady = false;
+  gpsAvailable = false;
+  apnDetectedForCurrentSim = false;
+  lastModemRetryMillis = millis();
   BleSerial.println("Dang khoi dong Modem Quectel EG800K...");
-  
+
   pinMode(MODEM_DTR, OUTPUT);
   digitalWrite(MODEM_DTR, LOW);
   pinMode(MCU_SIM_EN_PIN, OUTPUT);
-  // GPIO2 được nối tới mạch bật modem; tạo một chu kỳ bật để modem khởi động.
+  // GPIO2 là SIM-PWR-EN (set LOW to OFF, giữ HIGH để bật nguồn EG800K).
   digitalWrite(MCU_SIM_EN_PIN, LOW);
-  delay(1000);
+  waitWithLocalTasks(1000);
   digitalWrite(MCU_SIM_EN_PIN, HIGH);
-  delay(5000);
+  waitWithLocalTasks(5000);
 
   BleSerial.println("Dang kiem tra giao tiep voi Modem...");
   const unsigned long baudRates[] = {115200, 9600, 57600, 230400};
@@ -214,7 +546,7 @@ void setupModem() {
   for (unsigned long baudRate : baudRates) {
     simSerial.end();
     simSerial.begin(baudRate, SERIAL_8N1, MCU_SIM_RX_PIN, MCU_SIM_TX_PIN);
-    delay(300);
+    waitWithLocalTasks(300);
     while (simSerial.available()) {
       simSerial.read();
     }
@@ -222,10 +554,12 @@ void setupModem() {
     for (int attempt = 0; attempt < 3 && response.indexOf("OK") < 0; ++attempt) {
       simSerial.print("AT\r\n");
       unsigned long deadline = millis() + 1000;
-      while (millis() < deadline) {
+      while (static_cast<long>(millis() - deadline) < 0) {
         while (simSerial.available()) {
           response += static_cast<char>(simSerial.read());
         }
+        updateLocalRentalState();
+        vTaskDelay(pdMS_TO_TICKS(10));
       }
     }
     if (response.indexOf("OK") >= 0) {
@@ -246,28 +580,27 @@ void setupModem() {
     BleSerial.println("Loi: Modem co phan hoi AT nhung khoi tao that bai; kiem tra SIM va trang thai modem.");
     return;
   }
+  updateLocalRentalState();
 
   BleSerial.println("Dang ket noi nha mang (co the mat 10-30s)...");
-  if (!modem.waitForNetwork(60000L)) {
+  bool networkOk = false;
+  for (int attempt = 0; attempt < 6 && !networkOk; ++attempt) {
+    networkOk = modem.waitForNetwork(10000L);
+    updateLocalRentalState();
+  }
+  if (!networkOk) {
     BleSerial.println("Loi: Khong tim thay song!");
     return;
   }
 
   BleSerial.println("Da co song! Dang kich hoat GPRS...");
-  
-  // Cấu hình APN trực tiếp cho EG800K.
-  modem.sendAT("+CGDCONT=1,\"IP\",\"v-internet\"");
-  modem.waitResponse();
 
-  if (!modem.gprsConnect("v-internet")) {
-    BleSerial.println("Loi: Ket noi Data that bai! Thu lai...");
-    delay(5000);
-    if (!modem.gprsConnect("")) {
-      BleSerial.println("Loi nghiem trong: Van khong the ket noi Data.");
-      return;
-    }
+  if (!connectMobileData()) {
+    BleSerial.println("Loi nghiem trong: Van khong the ket noi Data.");
+    return;
   }
-  
+  updateLocalRentalState();
+
   String gpsStartResponse;
   modem.sendAT("+QGPS=1");
   int gpsStartStatus = modem.waitResponse(5000L, gpsStartResponse);
@@ -280,29 +613,134 @@ void setupModem() {
     BleSerial.println("Canh bao: QGPS tra ve status khac OK, van thu QGPSLOC");
   }
   modemReady = true;
+  consecutiveSyncFailures = 0;
+  // Đồng bộ ngay ở vòng lặp đầu tiên sau khi có 4G.
+  lastSyncMillis = millis() - 10001UL;
   BleSerial.println(">> Da ket noi Internet 4G thanh cong!");
 }
 
+long parseContentLength(const String &lowerHeaders) {
+  int pos = lowerHeaders.indexOf("\r\ncontent-length:");
+  if (pos < 0) {
+    return -1;
+  }
+  int valueStart = pos + 17;
+  int lineEnd = lowerHeaders.indexOf("\r\n", valueStart);
+  String value = lineEnd >= 0 ? lowerHeaders.substring(valueStart, lineEnd)
+                              : lowerHeaders.substring(valueStart);
+  value.trim();
+  if (value.length() == 0) {
+    return -1;
+  }
+  return value.toInt();
+}
+
+bool isChunkedTransfer(const String &lowerHeaders) {
+  int pos = lowerHeaders.indexOf("\r\ntransfer-encoding:");
+  if (pos < 0) {
+    return false;
+  }
+  int lineEnd = lowerHeaders.indexOf("\r\n", pos + 2);
+  String line = lineEnd >= 0 ? lowerHeaders.substring(pos + 2, lineEnd)
+                             : lowerHeaders.substring(pos + 2);
+  return line.indexOf("chunked") >= 0;
+}
+
+String extractHttpBody(const String &response) {
+  int headerEnd = response.indexOf("\r\n\r\n");
+  if (headerEnd < 0) {
+    return "";
+  }
+  String lowerHeaders = response.substring(0, headerEnd);
+  lowerHeaders.toLowerCase();
+  String rawBody = response.substring(headerEnd + 4);
+  if (!isChunkedTransfer(lowerHeaders)) {
+    return rawBody;
+  }
+
+  String decoded;
+  decoded.reserve(rawBody.length());
+  int pos = 0;
+  int len = rawBody.length();
+  while (pos < len) {
+    int lineEnd = rawBody.indexOf("\r\n", pos);
+    if (lineEnd < 0) {
+      break;
+    }
+    String sizeStr = rawBody.substring(pos, lineEnd);
+    int semi = sizeStr.indexOf(';');
+    if (semi >= 0) {
+      sizeStr = sizeStr.substring(0, semi);
+    }
+    sizeStr.trim();
+    long chunkSize = strtol(sizeStr.c_str(), nullptr, 16);
+    if (chunkSize <= 0) {
+      break;
+    }
+    pos = lineEnd + 2;
+    if (pos + chunkSize > len) {
+      decoded += rawBody.substring(pos);
+      break;
+    }
+    decoded += rawBody.substring(pos, pos + static_cast<int>(chunkSize));
+    pos += static_cast<int>(chunkSize) + 2;
+  }
+  return decoded;
+}
+
 bool readServerResponse(String &response) {
+  response = "";
+  response.reserve(1024);
   unsigned long deadline = millis() + 15000;
   unsigned long lastDataMillis = millis();
-  while (millis() < deadline) {
+  int headerEnd = -1;
+  long contentLength = -1;
+  bool chunked = false;
+  while (static_cast<long>(millis() - deadline) < 0) {
     bool receivedData = false;
     while (client.available()) {
-      response += static_cast<char>(client.read());
+      int ch = client.read();
+      if (ch >= 0 && response.length() < MAX_HTTP_RESPONSE_BYTES) {
+        response += static_cast<char>(ch);
+      }
       receivedData = true;
     }
     if (receivedData) {
       lastDataMillis = millis();
-    } else if (response.indexOf("\r\n\r\n") >= 0 &&
-               millis() - lastDataMillis >= 500) {
-      break;
+      if (headerEnd < 0) {
+        headerEnd = response.indexOf("\r\n\r\n");
+        if (headerEnd >= 0) {
+          String lowerHeaders = response.substring(0, headerEnd);
+          lowerHeaders.toLowerCase();
+          contentLength = parseContentLength(lowerHeaders);
+          chunked = isChunkedTransfer(lowerHeaders);
+        }
+      }
     }
-    triggerRentalWarningIfDue();
-    delay(10);
+    if (headerEnd >= 0) {
+      size_t bodyLen = response.length() - static_cast<size_t>(headerEnd + 4);
+      if (contentLength >= 0 && bodyLen >= static_cast<size_t>(contentLength)) {
+        break;
+      }
+      if (chunked &&
+          (response.endsWith("\r\n0\r\n\r\n") ||
+           (bodyLen == 5 && response.endsWith("0\r\n\r\n")))) {
+        break;
+      }
+      if (!receivedData) {
+        unsigned long idleMs = millis() - lastDataMillis;
+        // Nếu đã có dữ liệu body thì chờ 500ms yên lặng; nếu mới có header
+        // (mạng 4G chậm) thì chờ tối đa 2500ms để không cắt mất JSON UNLOCK.
+        if ((bodyLen > 0 && idleMs >= 500) || (bodyLen == 0 && idleMs >= 2500)) {
+          break;
+        }
+      }
+    }
+    updateLocalRentalState();
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
   client.stop();
-  return response.indexOf("\r\n\r\n") >= 0;
+  return headerEnd >= 0;
 }
 
 bool parseGpsCoordinate(String token, double &coordinate) {
@@ -333,8 +771,12 @@ bool parseGpsCoordinate(String token, double &coordinate) {
   return true;
 }
 
-bool syncWithServer(float batteryVolts) {
-  String path = String(server_base_path) + bike_id + "/?batt=" + String(batteryVolts, 2);
+bool syncWithServer() {
+  String path = String(server_base_path) + bike_id + "/";
+  String sentPiggybackAck = pendingAckCommandId;
+  if (sentPiggybackAck.length() > 0) {
+    path += "?ack=" + sentPiggybackAck;
+  }
 
   BleSerial.println("Dang dong bo voi server qua HTTPS...");
   if (!client.connect(server_host, server_port)) {
@@ -361,41 +803,224 @@ bool syncWithServer(float batteryVolts) {
     return false;
   }
 
-  int bodyStart = response.indexOf("\r\n\r\n");
-  String body = response.substring(bodyStart + 4);
-  StaticJsonDocument<256> doc;
-  DeserializationError error = deserializeJson(doc, body);
-  
-  if (error) {
-    BleSerial.println("Loi phan tich JSON tu server");
+  int httpStatus = parseHttpStatusCode(response);
+  uint32_t headerEpoch = parseHttpDate(response);
+  if (httpStatus != 200) {
+    BleSerial.print("Loi: HTTP status tu server khong phai 200: ");
+    BleSerial.println(static_cast<unsigned long>(httpStatus));
+    if (headerEpoch != 0) {
+      onEpochSynced(headerEpoch);
+    }
     return false;
   }
 
-  const char* command = doc["command"];
-  if (String(command) == "UNLOCK") {
+  if (sentPiggybackAck.length() > 0 && pendingAckCommandId == sentPiggybackAck) {
+    clearPendingAckCommandId();
+  }
+
+  String body = extractHttpBody(response);
+  StaticJsonDocument<768> doc;
+  DeserializationError error = deserializeJson(doc, body);
+
+  if (error) {
+    BleSerial.println("Loi phan tich JSON tu server");
+    if (headerEpoch != 0) {
+      onEpochSynced(headerEpoch);
+    }
+    return false;
+  }
+
+  bool hasServerRentalState =
+      doc["is_rented"].is<bool>() &&
+      (doc["remaining_seconds"].is<int>() || doc["remaining_seconds"].is<long>());
+  uint32_t serverEpoch = doc["server_epoch"] | 0UL;
+  if (serverEpoch < MIN_VALID_EPOCH) {
+    serverEpoch = headerEpoch;
+  }
+  if (serverEpoch >= MIN_VALID_EPOCH) {
+    if (hasServerRentalState) {
+      // Có trạng thái trực tiếp từ server nên chỉ cập nhật đồng hồ UTC,
+      // tránh khóa tạm 1 nhịp theo rentalEndEpoch cũ trước khi xử lý JSON.
+      syncedEpoch = serverEpoch;
+      syncedEpochMillis = millis();
+    } else {
+      onEpochSynced(serverEpoch);
+    }
+  }
+
+  String cmd = String(doc["command"] | "NONE");
+  int serverRemaining = doc["remaining_seconds"] | 0;
+  bool serverIsRented = doc["is_rented"] | false;
+  bool hasServerLight = doc["light_enabled"].is<bool>();
+  bool serverLight = hasServerLight ? doc["light_enabled"].as<bool>() : lightEnabled;
+  String commandId = doc["command_id"] | "";
+  bool isDuplicateCommand =
+      (commandId.length() > 0 && commandId == lastHandledCommandId);
+
+  if (cmd == "UNLOCK") {
+    consecutiveServerNotRented = 0;
     int duration = doc["duration"] | 60; // Mặc định mở 60 giây nếu không gửi thời gian
+    if (duration <= 0) {
+      duration = 60;
+    }
     unsigned long now = millis();
     unsigned long extension = static_cast<unsigned long>(duration) * 1000UL;
-    rentalEndTime = isBikeUnlocked && static_cast<long>(now - rentalEndTime) < 0
-      ? rentalEndTime + extension
-      : now + extension;
-    isBikeUnlocked = true;
-    warningTriggered = false;
-    geofenceAlarmActive = false;
-    digitalWrite(RELAY_WHEEL_PIN, RELAY_INACTIVE);
-    digitalWrite(RELAY_SPEAKER_PIN, RELAY_INACTIVE);
-    
-    digitalWrite(RELAY_POWER_PIN, RELAY_ACTIVE);
-    startFlashes(2);
-    scheduleSpeakerOn();
-    BleSerial.println(">> LENH HTTPS: DA MO KHOA XE, NHAY DEN 2 LAN");
-  } else if (String(command) == "LOCK") {
+    bool hasValidLocalSession =
+        isBikeUnlocked && static_cast<long>(now - rentalEndTime) < 0;
+
+    if (isDuplicateCommand && serverRemaining <= 0 && !hasValidLocalSession) {
+      BleSerial.println(">> LENH HTTPS: UNLOCK TRUNG ID (PHIEN DA KET THUC), BO QUA & GUI ACK");
+    } else {
+      if (serverRemaining > 0) {
+        rentalEndTime = now + static_cast<unsigned long>(serverRemaining) * 1000UL;
+      } else if (!isDuplicateCommand) {
+        rentalEndTime = hasValidLocalSession
+          ? rentalEndTime + extension
+          : now + extension;
+      }
+      isBikeUnlocked = true;
+      geofenceBlocked = false;
+      rentalNeedsClockCheck = false;
+      lightEnabled = hasServerLight ? serverLight : true;
+      if (hasEpoch()) {
+        rentalEndEpoch = currentEpoch() + rentalRemainingMs() / 1000UL;
+      }
+      // Lưu NVS trước khi đóng relay để chống mất phiên nếu sập nguồn ngay lúc nhận lệnh.
+      saveRentalState();
+      if (commandId.length() > 0) {
+        saveLastHandledCommandId(commandId);
+        savePendingAckCommandId(commandId);
+      }
+      applyActiveRelays();
+      if (!isDuplicateCommand) {
+        secondGuidanceTriggered = false;
+        if (!speakerActive && !findSirenEnabled) {
+          vTaskDelay(pdMS_TO_TICKS(RELAY_STAGGER_DELAY_MS));
+        }
+        startSpeaker(60000UL);
+        BleSerial.println(">> LENH HTTPS: BAT KHOA/DIEN GPIO4, DEN GPIO5, LOA GPIO6 LAN 1");
+      } else {
+        BleSerial.println(">> LENH HTTPS: UNLOCK TRUNG ID (DA XU LY), DONG BO LAI THOI GIAN & GUI ACK");
+      }
+    }
+  } else if (cmd == "LOCK") {
+    consecutiveServerNotRented = 0;
     isBikeUnlocked = false;
-    warningTriggered = false;
-    geofenceAlarmActive = false;
+    geofenceBlocked = false;
+    lightEnabled = false;
+    secondGuidanceTriggered = false;
     applyLockedState();
-    startFlashes(1);
-    BleSerial.println(">> LENH HTTPS: DA KHOA XE");
+    digitalWrite(RELAY_GEOFENCE_PIN, RELAY_INACTIVE);
+    clearRentalState();
+    BleSerial.println(">> LENH HTTPS: TAT KHOA/DIEN VA DEN");
+  } else {
+    if (cmd == "LIGHT_ON") {
+      lightEnabled = true;
+      if (!geofenceBlocked) {
+        setLightRelay(true);
+      }
+      if (isBikeUnlocked) {
+        saveRentalState();
+      }
+      BleSerial.println(">> LENH HTTPS: BAT DEN GPIO5");
+    } else if (cmd == "LIGHT_OFF") {
+      lightEnabled = false;
+      setLightRelay(false);
+      if (isBikeUnlocked) {
+        saveRentalState();
+      }
+      BleSerial.println(">> LENH HTTPS: TAT DEN GPIO5");
+    } else if (cmd == "FIND") {
+      speakerActive = false;
+      findSirenEnabled = true;
+      digitalWrite(RELAY_SPEAKER_PIN, RELAY_ACTIVE);
+      BleSerial.println(">> LENH HTTPS: BAT COI TIM XE GPIO6");
+    } else if (cmd == "SILENCE") {
+      speakerActive = false;
+      findSirenEnabled = false;
+      digitalWrite(RELAY_SPEAKER_PIN, RELAY_INACTIVE);
+      BleSerial.println(">> LENH HTTPS: TAT COI TIM XE GPIO6");
+    }
+
+    // Đối chiếu trạng thái thuê trực tiếp từ server (chỉ khi JSON có đủ trường đúng kiểu).
+    if (hasServerRentalState) {
+      if (!serverIsRented && serverRemaining <= 0) {
+        if (isBikeUnlocked) {
+          ++consecutiveServerNotRented;
+          BleSerial.print("Canh bao: Server bao is_rented=false (lan ");
+          BleSerial.print(consecutiveServerNotRented);
+          BleSerial.print("/");
+          BleSerial.print(MAX_SERVER_NOT_RENTED_BEFORE_LOCK);
+          BleSerial.println(")");
+          if (consecutiveServerNotRented >= MAX_SERVER_NOT_RENTED_BEFORE_LOCK) {
+            consecutiveServerNotRented = 0;
+            isBikeUnlocked = false;
+            geofenceBlocked = false;
+            lightEnabled = false;
+            secondGuidanceTriggered = false;
+            applyLockedState();
+            digitalWrite(RELAY_GEOFENCE_PIN, RELAY_INACTIVE);
+            clearRentalState();
+            BleSerial.println(">> DONG BO SERVER: HET PHIEN THUE (DA XAC NHAN), KHOA XE");
+          }
+        } else {
+          consecutiveServerNotRented = 0;
+        }
+      } else if (serverIsRented && serverRemaining > 0) {
+        consecutiveServerNotRented = 0;
+        bool wasUnlocked = isBikeUnlocked;
+        uint32_t oldEndEpoch = rentalEndEpoch;
+        bool oldLight = lightEnabled;
+
+        rentalEndTime = millis() + static_cast<unsigned long>(serverRemaining) * 1000UL;
+        if (hasEpoch()) {
+          rentalEndEpoch = currentEpoch() + static_cast<uint32_t>(serverRemaining);
+        }
+        if (hasServerLight && cmd != "LIGHT_ON" && cmd != "LIGHT_OFF") {
+          lightEnabled = serverLight;
+        }
+        isBikeUnlocked = true;
+        rentalNeedsClockCheck = false;
+        if (!wasUnlocked || serverRemaining > 120) {
+          secondGuidanceTriggered = false;
+        }
+        applyActiveRelays();
+
+        long epochDiff = static_cast<long>(rentalEndEpoch - oldEndEpoch);
+        bool epochChanged = (rentalEndEpoch != 0 && (oldEndEpoch == 0 || epochDiff > 15 || epochDiff < -15));
+        if (!wasUnlocked || lightEnabled != oldLight || epochChanged) {
+          saveRentalState();
+        }
+        if (!wasUnlocked) {
+          BleSerial.print(">> DONG BO SERVER: KHOI PHUC PHIEN THUE, CON ");
+          BleSerial.print(static_cast<unsigned long>(serverRemaining));
+          BleSerial.println(" s");
+        }
+      } else if (serverRemaining > 0) {
+        consecutiveServerNotRented = 0;
+        BleSerial.println("Canh bao: Server bao is_rented=false nhung remaining_seconds>0, giu nguyen trang thai");
+      }
+    }
+  }
+
+  if (commandId.length() > 0) {
+    saveLastHandledCommandId(commandId);
+    savePendingAckCommandId(commandId);
+    String ackPath = String(server_base_path) + bike_id + "/?ack=" + commandId;
+    client.stop();
+    if (client.connect(server_host, server_port)) {
+      client.print("GET ");
+      client.print(ackPath);
+      client.println(" HTTP/1.1");
+      client.print("Host: ");
+      client.println(server_host);
+      client.println("Connection: close");
+      client.println();
+      String ackResponse;
+      if (readServerResponse(ackResponse) && parseHttpStatusCode(ackResponse) == 200) {
+        clearPendingAckCommandId();
+      }
+    }
   }
   return true;
 }
@@ -484,9 +1109,16 @@ void sendGpsUpdate() {
     BleSerial.println("Loi: Server khong tra ve phan hoi GPS");
     return;
   }
-  int bodyStart = response.indexOf("\r\n\r\n");
+  uint32_t gpsHeaderEpoch = parseHttpDate(response);
+  if (gpsHeaderEpoch != 0) {
+    onEpochSynced(gpsHeaderEpoch);
+  }
+  if (parseHttpStatusCode(response) != 200) {
+    BleSerial.println("Loi: API GPS tra ve HTTP khac 200");
+    return;
+  }
   StaticJsonDocument<256> result;
-  String responseBody = response.substring(bodyStart + 4);
+  String responseBody = extractHttpBody(response);
   if (deserializeJson(result, responseBody)) {
     BleSerial.println("Loi: Phan tich phan hoi GPS that bai");
     return;
@@ -500,12 +1132,17 @@ void sendGpsUpdate() {
   BleSerial.print("Geofence: ");
   BleSerial.println(inside ? "TRONG VUNG" : "NGOAI VUNG");
   if (!inside) {
-    geofenceAlarmActive = true;
-    digitalWrite(RELAY_SPEAKER_PIN, RELAY_ACTIVE);
-    digitalWrite(RELAY_WHEEL_PIN, RELAY_ACTIVE);
-    digitalWrite(RELAY_POWER_PIN, RELAY_INACTIVE);
-    isBikeUnlocked = false;
+    geofenceBlocked = true;
+    setLockRelay(false);
+    setLightRelay(false);
+    digitalWrite(RELAY_GEOFENCE_PIN, RELAY_ACTIVE);
     BleSerial.println(">> CANH BAO: XE RA NGOAI VUNG AN TOAN");
+  } else {
+    geofenceBlocked = false;
+    digitalWrite(RELAY_GEOFENCE_PIN, RELAY_INACTIVE);
+    if (isBikeUnlocked) {
+      applyActiveRelays();
+    }
   }
 }
 
@@ -516,60 +1153,111 @@ void setup() {
 
   // Khởi tạo trạng thái Relay
   pinMode(MCU_LED, OUTPUT);
-  pinMode(RELAY_POWER_PIN, OUTPUT);
+  pinMode(RELAY_LOCK_PIN, OUTPUT);
   pinMode(RELAY_LIGHT_PIN, OUTPUT);
   pinMode(RELAY_SPEAKER_PIN, OUTPUT);
-  pinMode(RELAY_WHEEL_PIN, OUTPUT);
+  pinMode(RELAY_GEOFENCE_PIN, OUTPUT);
   digitalWrite(MCU_LED, HIGH);
-  digitalWrite(RELAY_POWER_PIN, RELAY_INACTIVE);
-  digitalWrite(RELAY_LIGHT_PIN, RELAY_INACTIVE);
+  setLockRelay(false);
+  setLightRelay(false);
   digitalWrite(RELAY_SPEAKER_PIN, RELAY_INACTIVE);
-  digitalWrite(RELAY_WHEEL_PIN, RELAY_INACTIVE);
+  digitalWrite(RELAY_GEOFENCE_PIN, RELAY_INACTIVE);
   BaseType_t taskCreated = xTaskCreate(
       relayEffectsTask, "relay-effects", 4096, nullptr, 2,
-      &relayEffectsTaskHandle);
+      nullptr);
   if (taskCreated != pdPASS) {
-    BleSerial.println("Loi: Khong tao duoc task dieu khien relay GPIO5/GPIO7");
+    BleSerial.println("Loi: Khong tao duoc task dieu khien relay GPIO5/GPIO6");
   }
+
+  BleSerial.print("Ly do reset: ");
+  BleSerial.println(static_cast<unsigned long>(esp_reset_reason()));
+
+  // Khôi phục phiên thuê đã lưu trước khi chờ modem.
+  rentalStoreReady = rentalStore.begin("rental", false);
+  if (!rentalStoreReady) {
+    BleSerial.println("Loi: Khong mo duoc NVS 'rental'; phien thue se khong duoc luu");
+  }
+  restoreRentalState();
 
   // Kết nối 4G để gọi API HTTPS
   setupModem();
 }
 
 void triggerRentalWarningIfDue() {
-  if (!isBikeUnlocked || warningTriggered) {
+  if (!isBikeUnlocked || secondGuidanceTriggered) {
     return;
   }
 
   long remaining = static_cast<long>(rentalEndTime - millis());
-  if (remaining <= 30000 && remaining > 0) {
-    warningTriggered = true;
-    startFlashes(5);
-    BleSerial.println(">> CANH BAO: CON 30 GIAY, NHAY DEN 5 LAN");
+  if (remaining <= 120000 && remaining > 0) {
+    secondGuidanceTriggered = true;
+    startSpeaker(static_cast<unsigned long>(remaining));
+    BleSerial.println(">> HUONG DAN: CON 2 PHUT, BAT LOA GPIO6 LAN 2");
   }
 }
 
-void loop() {
-  if (millis() - lastBleHeartbeatMillis >= 5000) {
-    lastBleHeartbeatMillis = millis();
-    BleSerial.heartbeat();
-  }
-
+void updateLocalRentalState() {
   // Tự động khóa xe khi hết thời gian thuê
   if (isBikeUnlocked && static_cast<long>(millis() - rentalEndTime) >= 0) {
+    consecutiveServerNotRented = 0;
     isBikeUnlocked = false;
+    geofenceBlocked = false;
+    lightEnabled = false;
+    secondGuidanceTriggered = false;
     applyLockedState();
+    digitalWrite(RELAY_GEOFENCE_PIN, RELAY_INACTIVE);
+    clearRentalState();
     BleSerial.println(">> DA HET GIO THUE: TU DONG KHOA XE");
   }
   triggerRentalWarningIfDue();
 
-  // Lấy lệnh và gửi điện áp lên server mỗi 5 giây
-  if (modemReady && millis() - lastSyncMillis > 5000) {
+  // Checkpoint số giây còn lại vào NVS định kỳ trong lúc đang thuê.
+  if (isBikeUnlocked &&
+      static_cast<long>(millis() - lastRentalSaveMillis) >=
+          static_cast<long>(RENTAL_SAVE_INTERVAL_MS)) {
+    saveRentalState();
+  }
+}
+
+void loop() {
+  if (static_cast<long>(millis() - lastBleHeartbeatMillis) >= 5000) {
+    lastBleHeartbeatMillis = millis();
+    BleSerial.heartbeat();
+  }
+
+  updateLocalRentalState();
+
+  // Tự động thử khởi động lại modem nếu khởi tạo ban đầu thất bại hoặc mất kết nối kéo dài
+  if (!modemReady) {
+    if (static_cast<long>(millis() - lastModemRetryMillis) >=
+        static_cast<long>(MODEM_RETRY_INTERVAL_MS)) {
+      BleSerial.println("Modem chua san sang: thu ket noi lai 4G...");
+      setupModem();
+    }
+    return;
+  }
+
+  // Lấy lệnh từ server mỗi 10 giây
+  if (static_cast<long>(millis() - lastSyncMillis) > 10000) {
     lastSyncMillis = millis();
-    int battRaw = analogRead(BATTERY_PIN);
-    float battVolts = (battRaw / 4095.0) * 3.3 * 2; 
-    syncWithServer(battVolts);
-    if (gpsAvailable) {
+    if (syncWithServer()) {
+      consecutiveSyncFailures = 0;
+    } else {
+      ++consecutiveSyncFailures;
+      if (consecutiveSyncFailures >= MAX_SYNC_FAILURES_BEFORE_RECONNECT) {
+        BleSerial.println("Canh bao: Dong bo HTTPS loi nhieu lan, thu ket noi lai GPRS...");
+        if (!connectMobileData() ||
+            consecutiveSyncFailures >= MAX_SYNC_FAILURES_BEFORE_RECONNECT * 2) {
+          BleSerial.println("Loi: GPRS khong phuc hoi, dat lai trang thai modem de khoi dong lai");
+          modemReady = false;
+          gpsAvailable = false;
+          consecutiveSyncFailures = 0;
+          lastModemRetryMillis = millis();
+          return;
+        }
+      }
+    }
+    if (modemReady && gpsAvailable) {
       sendGpsUpdate();
     }
   }
