@@ -134,6 +134,10 @@ BleLogSerial BleSerial;
 #define MCU_LED 10
 #define MODEM_DTR 0
 
+// 1 = Cấp nguồn qua VBAT + GND (3.8-4.2V): giữ GPIO2=LOW, ngủ đêm dùng AT+CFUN=0 + AT+QSCLK=1 + giữ DTR(GPIO0)=HIGH.
+// 0 = Cấp nguồn qua VIN/USB (5-12V): điều khiển nguồn Buck SIM onboard bằng GPIO2=HIGH/LOW.
+#define TDM2421_POWER_VIA_VBAT 1
+
 #define RELAY_LOCK_PIN    4    // Relay 1: Khóa/nguồn xe trong thời gian thuê
 #define RELAY_LIGHT_PIN   5    // Relay 2: Đèn xe
 #define RELAY_SPEAKER_PIN 6    // Relay 3: Loa hướng dẫn
@@ -190,6 +194,8 @@ bool gpsPowered = false;
 bool serverWantsGps = false;
 bool modemSleepSupported = false;
 bool modemSleeping = false;
+bool wokeFromDeepSleep = false;
+int modemSetupAttempts = 0;
 unsigned long syncIntervalMs = 10000UL;
 unsigned long lockedSinceMillis = 0;
 unsigned long lastParkedGpsMillis = 0;
@@ -658,7 +664,7 @@ void updateGpsPowerPolicy() {
 }
 
 void enterNightDeepSleep(uint32_t sleepSeconds) {
-  BleSerial.print(">> CHE DO NGU DEM: Tat nguon 4G & Deep Sleep ");
+  BleSerial.print(">> CHE DO NGU DEM: Dua modem 4G & ESP32 vao Deep Sleep ");
   BleSerial.print(static_cast<unsigned long>(sleepSeconds));
   BleSerial.println(" s");
 
@@ -666,19 +672,36 @@ void enterNightDeepSleep(uint32_t sleepSeconds) {
   digitalWrite(RELAY_GEOFENCE_PIN, RELAY_INACTIVE);
   digitalWrite(MCU_LED, LOW);
 
-  if (gpsPowered) {
-    wakeModem();
-    modem.sendAT("+QGPSEND");
-    modem.waitResponse(2000L);
-    gpsPowered = false;
-  }
+  wakeModem();
+  modem.sendAT("+QGPSEND");
+  modem.waitResponse(2000L);
+  gpsPowered = false;
   client.stop();
 
-  // Cắt nguồn hoàn toàn module SIM EG800K qua GPIO2 (SIM-PWR-EN = LOW) và giữ trạng thái khi Deep Sleep.
+#if TDM2421_POWER_VIA_VBAT
+  // Cấp nguồn trực tiếp qua VBAT: không ngắt được nguồn bằng GPIO2 (phải giữ GPIO2=LOW).
+  // Tắt sạch RF 4G + SIM (AT+CFUN=0), bật DTR sleep (AT+QSCLK=1) và khóa giữ DTR (GPIO0) mức HIGH
+  // suốt Deep Sleep để EG800K hạ dòng xuống ~0.5-2mA.
+  modem.gprsDisconnect();
+  modem.sendAT("+CFUN=0");
+  int cfunStatus = modem.waitResponse(10000L);
+  BleSerial.print("Modem CFUN=0: ");
+  BleSerial.println(cfunStatus == 1 ? "OK" : "LOI");
+  modem.sendAT("+QSCLK=1");
+  modem.waitResponse(2000L);
+
+  digitalWrite(MCU_SIM_EN_PIN, LOW);
+  digitalWrite(MODEM_DTR, HIGH);
+  gpio_hold_en(static_cast<gpio_num_t>(MCU_SIM_EN_PIN));
+  gpio_hold_en(static_cast<gpio_num_t>(MODEM_DTR));
+  gpio_deep_sleep_hold_en();
+#else
+  // Cấp nguồn qua VIN: cắt nguồn hoàn toàn Buck SIM qua GPIO2 (SIM-PWR-EN = LOW).
   digitalWrite(MODEM_DTR, LOW);
   digitalWrite(MCU_SIM_EN_PIN, LOW);
   gpio_hold_en(static_cast<gpio_num_t>(MCU_SIM_EN_PIN));
   gpio_deep_sleep_hold_en();
+#endif
 
   BleSerial.shutdown();
   Serial.flush();
@@ -697,16 +720,23 @@ void setupModem() {
   modemSleeping = false;
   apnDetectedForCurrentSim = false;
   lastModemRetryMillis = millis();
+  ++modemSetupAttempts;
   BleSerial.println("Dang khoi dong Modem Quectel EG800K...");
 
   pinMode(MODEM_DTR, OUTPUT);
-  digitalWrite(MODEM_DTR, LOW);
+  digitalWrite(MODEM_DTR, LOW);  // Kéo DTR=LOW đánh thức UART của EG800K
   pinMode(MCU_SIM_EN_PIN, OUTPUT);
+#if TDM2421_POWER_VIA_VBAT
+  // Theo tài liệu TDM2421: cấp nguồn qua VBAT bắt buộc giữ SIM-PWR-EN (GPIO2) mức LOW (0).
+  digitalWrite(MCU_SIM_EN_PIN, LOW);
+  waitWithLocalTasks((wokeFromDeepSleep && modemSetupAttempts == 1) ? 300 : 4000);
+#else
   // GPIO2 là SIM-PWR-EN (set LOW to OFF, giữ HIGH để bật nguồn EG800K).
   digitalWrite(MCU_SIM_EN_PIN, LOW);
   waitWithLocalTasks(1000);
   digitalWrite(MCU_SIM_EN_PIN, HIGH);
   waitWithLocalTasks(5000);
+#endif
 
   BleSerial.println("Dang kiem tra giao tiep voi Modem...");
   const unsigned long baudRates[] = {115200, 9600, 57600, 230400};
@@ -744,6 +774,26 @@ void setupModem() {
   }
   simSerial.begin(detectedBaud, SERIAL_8N1, MCU_SIM_RX_PIN, MCU_SIM_TX_PIN);
 
+#if TDM2421_POWER_VIA_VBAT
+  // Nếu thử lại sau khi lỗi mạng nhiều lần, soft-reset modem vì không cắt nguồn bằng GPIO2.
+  if (modemSetupAttempts > 1) {
+    BleSerial.println("Dang khoi dong lai mem modem (AT+CFUN=1,1)...");
+    modem.sendAT("+CFUN=1,1");
+    modem.waitResponse(5000L);
+    waitWithLocalTasks(5000);
+  }
+  // Đánh thức lại sóng 4G & SIM sau chế độ ngủ đêm AT+CFUN=0 trước khi gọi modem.init().
+  modem.sendAT("+CFUN=1");
+  modem.waitResponse(10000L);
+  unsigned long simDeadline = millis() + 5000UL;
+  while (static_cast<long>(millis() - simDeadline) < 0) {
+    if (modem.getSimStatus() == SIM_READY) {
+      break;
+    }
+    waitWithLocalTasks(300);
+  }
+#endif
+
   if (!modem.init()) {
     BleSerial.println("Loi: Modem co phan hoi AT nhung khoi tao that bai; kiem tra SIM va trang thai modem.");
     return;
@@ -775,8 +825,15 @@ void setupModem() {
   BleSerial.print("Modem DTR sleep (QSCLK=1): ");
   BleSerial.println(modemSleepSupported ? "BAT" : "KHONG HO TRO");
 
+  // Yêu cầu mạng LTE bật eDRX chu kỳ ngắn (10.24s) để giảm dòng chờ RF ban ngày nếu trạm BTS hỗ trợ.
+  modem.sendAT("+CEDRXS=1,4,\"0001\"");
+  int edrxStatus = modem.waitResponse(2000L);
+  BleSerial.print("Modem LTE eDRX: ");
+  BleSerial.println(edrxStatus == 1 ? "BAT" : "BO QUA");
+
   modemReady = true;
   gpsAvailable = true;
+  modemSetupAttempts = 0;
   consecutiveSyncFailures = 0;
   // Bật GPS ban đầu nếu đang thuê hoặc trong cửa sổ 3 phút đầu ghi nhận vị trí đậu.
   updateGpsPowerPolicy();
@@ -1451,20 +1508,31 @@ void setup() {
   // Nhả khóa giữ mức GPIO sau khi thức dậy từ Deep Sleep ban đêm.
   gpio_deep_sleep_hold_dis();
   gpio_hold_dis(static_cast<gpio_num_t>(MCU_SIM_EN_PIN));
+  gpio_hold_dis(static_cast<gpio_num_t>(MODEM_DTR));
   // Hạ xung CPU xuống 80MHz (APB vẫn giữ 80MHz, UART0/BLE/USB hoạt động bình thường).
   setCpuFrequencyMhz(80);
 
+  esp_reset_reason_t resetReason = esp_reset_reason();
+  wokeFromDeepSleep = (resetReason == ESP_RST_DEEPSLEEP);
+
   Serial.begin(115200);
-  BleSerial.begin(115200);
+  // Khi thức dậy kiểm tra định kỳ trong đêm từ Deep Sleep thì không bật BLE để tiết kiệm pin tối đa.
+  if (!wokeFromDeepSleep) {
+    BleSerial.begin(115200);
+  }
   delay(10);
 
-  // Khởi tạo trạng thái Relay
+  // Khởi tạo trạng thái Relay và SIM-PWR-EN ngay lập tức.
+  pinMode(MCU_SIM_EN_PIN, OUTPUT);
+#if TDM2421_POWER_VIA_VBAT
+  digitalWrite(MCU_SIM_EN_PIN, LOW);
+#endif
   pinMode(MCU_LED, OUTPUT);
   pinMode(RELAY_LOCK_PIN, OUTPUT);
   pinMode(RELAY_LIGHT_PIN, OUTPUT);
   pinMode(RELAY_SPEAKER_PIN, OUTPUT);
   pinMode(RELAY_GEOFENCE_PIN, OUTPUT);
-  digitalWrite(MCU_LED, HIGH);
+  digitalWrite(MCU_LED, wokeFromDeepSleep ? LOW : HIGH);
   setLockRelay(false);
   setLightRelay(false);
   digitalWrite(RELAY_SPEAKER_PIN, RELAY_INACTIVE);
@@ -1477,7 +1545,7 @@ void setup() {
   }
 
   BleSerial.print("Ly do reset: ");
-  BleSerial.println(static_cast<unsigned long>(esp_reset_reason()));
+  BleSerial.println(static_cast<unsigned long>(resetReason));
 
   // Khôi phục phiên thuê đã lưu trước khi chờ modem.
   rentalStoreReady = rentalStore.begin("rental", false);
@@ -1486,7 +1554,8 @@ void setup() {
   }
   restoreRentalState();
   if (!isBikeUnlocked) {
-    lockedSinceMillis = millis();
+    // Nếu thức dậy từ Deep Sleep ban đêm thì không bật cửa sổ GPS 3 phút để kiểm tra nhanh rồi ngủ tiếp.
+    lockedSinceMillis = wokeFromDeepSleep ? (millis() - GPS_IDLE_SHUTOFF_MS) : millis();
     lastParkedGpsMillis = millis();
   }
 
@@ -1529,6 +1598,58 @@ void updateLocalRentalState() {
           static_cast<long>(RENTAL_SAVE_INTERVAL_MS)) {
     saveRentalState();
   }
+}
+
+void maybeEnterIdleLightSleep() {
+  // Chỉ vào Light Sleep sau khi BLE đã tắt (sau 5 phút đầu khởi động), loa không kêu và modem đang sẵn sàng.
+  // Điều này giữ cổng USB CDC và BLE 100% ổn định trong 5 phút đầu debug/nạp code.
+  if (BleSerial.isActive() || speakerActive || !modemReady) {
+    return;
+  }
+
+  unsigned long now = millis();
+  long untilSync = static_cast<long>((lastSyncMillis + syncIntervalMs) - now);
+  if (untilSync < 1000L) {
+    return;
+  }
+
+  unsigned long sleepMs = static_cast<unsigned long>(untilSync);
+  if (isBikeUnlocked) {
+    unsigned long remainRental = rentalRemainingMs();
+    if (remainRental < 1000UL) {
+      return;
+    }
+    if (remainRental < sleepMs) {
+      sleepMs = remainRental;
+    }
+    if (!secondGuidanceTriggered && remainRental > 120000UL) {
+      unsigned long untilWarn = remainRental - 120000UL;
+      if (untilWarn < 1000UL) {
+        return;
+      }
+      if (untilWarn < sleepMs) {
+        sleepMs = untilWarn;
+      }
+    }
+    long untilSave = static_cast<long>((lastRentalSaveMillis + RENTAL_SAVE_INTERVAL_MS) - now);
+    if (untilSave > 0 && static_cast<unsigned long>(untilSave) < sleepMs) {
+      sleepMs = static_cast<unsigned long>(untilSave);
+    }
+  }
+
+  if (sleepMs < 1000UL) {
+    return;
+  }
+  if (sleepMs > 15000UL) {
+    sleepMs = 15000UL;
+  }
+
+  // Đảm bảo modem đã kéo DTR=HIGH trước khi ESP32 vào Light Sleep (giữ nguyên trạng thái mọi relay).
+  sleepModem();
+  Serial.flush();
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sleepMs) * 1000ULL);
+  esp_light_sleep_start();
 }
 
 void loop() {
@@ -1582,5 +1703,6 @@ void loop() {
       }
     }
   }
+  maybeEnterIdleLightSleep();
   vTaskDelay(pdMS_TO_TICKS(50));
 }

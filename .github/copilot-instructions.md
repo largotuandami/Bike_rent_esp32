@@ -140,8 +140,10 @@ Theo tài liệu kỹ thuật hãng (Trang 4, 5, 6):
 - **Chế độ tiết kiệm ắc quy (3 mức):**
   - Gộp GPS vào `/api/sync/<bike_id>/?lat=...&lon=...` để chỉ mở 1 kết nối HTTPS mỗi nhịp.
   - Chỉ bật GPS (`AT+QGPS=1`) khi đang thuê, khi server bật `gps_enabled`, trong 3 phút đầu sau khi khóa, hoặc kiểm tra định kỳ 30 phút/lần ban ngày; còn lại tắt bằng `AT+QGPSEND`.
-  - Tắt BLE tự động sau 5 phút nếu không có client kết nối, hạ CPU xuống 80MHz, tắt `MCU_LED` sau khi khởi động xong, dùng `AT+QSCLK=1` + `GPIO0` (`MODEM_DTR`) cho modem ngủ giữa các nhịp sync.
-  - Khi server trả `sleep_seconds >= 60` trong khung giờ ngủ đêm (chỉ khi xe đang khóa và không còn lệnh/ACK chờ): tắt GPS, kéo `GPIO2 = LOW` + `gpio_hold_en(GPIO_NUM_2)` + `gpio_deep_sleep_hold_en()` rồi vào `esp_deep_sleep_start()`. Khi thức dậy ở đầu `setup()` bắt buộc gọi `gpio_deep_sleep_hold_dis()` và `gpio_hold_dis(GPIO_NUM_2)`.
+  - Tắt BLE tự động sau 5 phút nếu không có client kết nối, hạ CPU xuống 80MHz, tắt `MCU_LED` sau khi khởi động xong, dùng `AT+QSCLK=1` + `AT+CEDRXS=1,4,"0001"` + `GPIO0` (`MODEM_DTR`) cho modem ngủ giữa các nhịp sync, và dùng `esp_light_sleep_start()` giữa các nhịp sync sau khi BLE đã tắt (tự tính thức đúng mốc cảnh báo 2 phút, checkpoint NVS và hết giờ thuê).
+  - Khi server trả `sleep_seconds >= 60` trong khung giờ ngủ đêm (chỉ khi xe đang khóa và không còn lệnh/ACK chờ):
+    - Ở chế độ nguồn **`VBAT` (`TDM2421_POWER_VIA_VBAT = 1`)**: luôn giữ `GPIO2 = LOW`, tắt GPS (`AT+QGPSEND`), gửi `AT+CFUN=0` + `AT+QSCLK=1`, kéo `GPIO0` (`MODEM_DTR`) lên `HIGH` và khóa giữ cả `GPIO0` (`HIGH`) lẫn `GPIO2` (`LOW`) bằng `gpio_hold_en()` + `gpio_deep_sleep_hold_en()` suốt Deep Sleep. Khi thức dậy ở đầu `setup()` bắt buộc gọi `gpio_deep_sleep_hold_dis()`, `gpio_hold_dis(GPIO_NUM_2)`, `gpio_hold_dis(GPIO_NUM_0)`, rồi gửi `AT+CFUN=1` chờ `SIM_READY` trước `modem.init()`.
+    - Ở chế độ nguồn `VIN` (`TDM2421_POWER_VIA_VBAT = 0`): tắt GPS, kéo `GPIO2 = LOW` + `gpio_hold_en(GPIO_NUM_2)` + `gpio_deep_sleep_hold_en()` rồi vào `esp_deep_sleep_start()`.
 
 ---
 
