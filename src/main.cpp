@@ -132,6 +132,7 @@ BleLogSerial BleSerial;
 #define MCU_SIM_RX_PIN 20
 #define MCU_SIM_EN_PIN 2
 #define MCU_LED 10
+#define MCU_BOOT_BUTTON_PIN 9  // Nút BOOT/USER (SW1): nhấn giữ >50ms khi đang chạy để bật lại BLE 5 phút
 #define MODEM_DTR 0
 
 // 1 = Cấp nguồn qua VBAT + GND (3.8-4.2V): giữ GPIO2=LOW, ngủ đêm dùng AT+CFUN=0 + AT+QSCLK=1 + giữ DTR(GPIO0)=HIGH.
@@ -196,7 +197,10 @@ bool modemSleepSupported = false;
 bool modemSleeping = false;
 bool wokeFromDeepSleep = false;
 int modemSetupAttempts = 0;
+int consecutiveModemFailures = 0;
 unsigned long syncIntervalMs = 10000UL;
+unsigned long parkedGpsIntervalMs = 0UL;  // 0 = tắt kiểm tra GPS định kỳ khi đang khóa (server cấu hình)
+unsigned long bleAutoOffMs = 90000UL;
 unsigned long lockedSinceMillis = 0;
 unsigned long lastParkedGpsMillis = 0;
 bool parkedGpsWindowActive = false;
@@ -206,13 +210,20 @@ int consecutiveSyncFailures = 0;
 int consecutiveServerNotRented = 0;
 const unsigned long MODEM_RETRY_INTERVAL_MS = 30000UL;
 const unsigned long RELAY_STAGGER_DELAY_MS = 150UL;
-const unsigned long BLE_AUTO_OFF_MS = 300000UL;               // Tắt BLE sau 5 phút nếu không ai kết nối
+const unsigned long BLE_AUTO_OFF_MS = 90000UL;                // Tự tắt BLE sau 90 giây nếu không ai kết nối
+const unsigned long BLE_MANUAL_ON_MS = 300000UL;              // Nhấn nút GPIO9 bật lại BLE 5 phút để debug
 const unsigned long GPS_IDLE_SHUTOFF_MS = 180000UL;           // Tắt GPS sau 3 phút khi xe đang khóa
-const unsigned long PARKED_GPS_CHECK_INTERVAL_MS = 1800000UL; // Khi đậu ban ngày, kiểm tra GPS 30 phút/lần
 const unsigned long PARKED_GPS_WINDOW_MS = 120000UL;          // Mỗi lần kiểm tra đậu bật GPS tối đa 2 phút
 const int MAX_SYNC_FAILURES_BEFORE_RECONNECT = 3;
 const int MAX_SERVER_NOT_RENTED_BEFORE_LOCK = 3;
+const int MAX_MODEM_FAILURES_BEFORE_OFFLINE_SLEEP = 4;
 const size_t MAX_HTTP_RESPONSE_BYTES = 4096;
+
+// Bộ nhớ RTC sống qua Deep Sleep (không ghi Flash): nhớ giờ mở cửa để chống đốt pin khi mất sóng ban đêm.
+RTC_DATA_ATTR uint32_t rtcSleepUntilEpoch = 0;
+RTC_DATA_ATTR uint32_t rtcLastKnownEpoch = 0;
+RTC_DATA_ATTR uint32_t rtcPlannedSleepSec = 0;
+RTC_DATA_ATTR uint8_t  rtcConsecutiveOfflineWakes = 0;
 
 // --- LƯU PHIÊN THUÊ VÀO NVS (chống mất phiên khi mất nguồn/reset) ---
 // rentalEndEpoch: thời điểm hết thuê theo giờ UTC thật (giây), 0 = chưa biết.
@@ -639,10 +650,10 @@ void updateGpsPowerPolicy() {
     return;
   }
 
-  // Ban ngày khi xe đậu, định kỳ 30 phút bật GPS tối đa 2 phút để kiểm tra chống trộm.
-  if (!parkedGpsWindowActive &&
+  // Ban ngày khi xe đậu, chỉ bật GPS kiểm tra định kỳ khi server cấu hình parked_gps_interval > 0.
+  if (parkedGpsIntervalMs > 0 && !parkedGpsWindowActive &&
       static_cast<long>(now - lastParkedGpsMillis) >=
-          static_cast<long>(PARKED_GPS_CHECK_INTERVAL_MS)) {
+          static_cast<long>(parkedGpsIntervalMs)) {
     parkedGpsWindowActive = true;
     parkedGpsStartMillis = now;
     BleSerial.println("GPS: Bat tam thoi kiem tra vi tri xe dau dinh ky");
@@ -651,8 +662,9 @@ void updateGpsPowerPolicy() {
   }
 
   if (parkedGpsWindowActive) {
-    if (static_cast<long>(now - parkedGpsStartMillis) >=
-        static_cast<long>(PARKED_GPS_WINDOW_MS)) {
+    if (parkedGpsIntervalMs == 0 ||
+        static_cast<long>(now - parkedGpsStartMillis) >=
+            static_cast<long>(PARKED_GPS_WINDOW_MS)) {
       parkedGpsWindowActive = false;
       lastParkedGpsMillis = now;
       setGpsPower(false);
@@ -663,10 +675,30 @@ void updateGpsPowerPolicy() {
   setGpsPower(false);
 }
 
-void enterNightDeepSleep(uint32_t sleepSeconds) {
+uint32_t estimatedCurrentEpoch() {
+  if (hasEpoch()) {
+    return currentEpoch();
+  }
+  if (rtcLastKnownEpoch >= MIN_VALID_EPOCH) {
+    return rtcLastKnownEpoch + rtcPlannedSleepSec + (millis() / 1000UL);
+  }
+  return 0;
+}
+
+void enterNightDeepSleep(uint32_t sleepSeconds, uint32_t sleepUntilEpoch = 0) {
+  if (sleepSeconds < 60) {
+    sleepSeconds = 60;
+  }
+  if (sleepSeconds > 43200) {
+    sleepSeconds = 43200;
+  }
   BleSerial.print(">> CHE DO NGU DEM: Dua modem 4G & ESP32 vao Deep Sleep ");
   BleSerial.print(static_cast<unsigned long>(sleepSeconds));
   BleSerial.println(" s");
+
+  rtcSleepUntilEpoch = sleepUntilEpoch;
+  rtcLastKnownEpoch = estimatedCurrentEpoch();
+  rtcPlannedSleepSec = sleepSeconds;
 
   applyLockedState();
   digitalWrite(RELAY_GEOFENCE_PIN, RELAY_INACTIVE);
@@ -680,26 +712,58 @@ void enterNightDeepSleep(uint32_t sleepSeconds) {
 
 #if TDM2421_POWER_VIA_VBAT
   // Cấp nguồn trực tiếp qua VBAT: không ngắt được nguồn bằng GPIO2 (phải giữ GPIO2=LOW).
-  // Tắt sạch RF 4G + SIM (AT+CFUN=0), bật DTR sleep (AT+QSCLK=1) và khóa giữ DTR (GPIO0) mức HIGH
-  // suốt Deep Sleep để EG800K hạ dòng xuống ~0.5-2mA.
+  // Tắt sạch RF 4G + SIM (AT+CFUN=0, dự phòng AT+CFUN=4), bật DTR sleep (AT+QSCLK=1)
+  // và khóa giữ DTR (GPIO0) = HIGH + toàn bộ chân Relay/LED suốt Deep Sleep để hạ dòng ~0.6-1.5mA.
   modem.gprsDisconnect();
-  modem.sendAT("+CFUN=0");
-  int cfunStatus = modem.waitResponse(10000L);
-  BleSerial.print("Modem CFUN=0: ");
+  int cfunStatus = 0;
+  for (int attempt = 0; attempt < 2 && cfunStatus != 1; ++attempt) {
+    modem.sendAT("+CFUN=0");
+    cfunStatus = modem.waitResponse(10000L);
+    if (cfunStatus != 1) {
+      vTaskDelay(pdMS_TO_TICKS(500));
+    }
+  }
+  if (cfunStatus != 1) {
+    BleSerial.println("Canh bao: CFUN=0 loi, thu fallback CFUN=4 (tat RF)");
+    modem.sendAT("+CFUN=4");
+    cfunStatus = modem.waitResponse(10000L);
+  }
+  BleSerial.print("Modem tat RF: ");
   BleSerial.println(cfunStatus == 1 ? "OK" : "LOI");
   modem.sendAT("+QSCLK=1");
   modem.waitResponse(2000L);
+  simSerial.flush();
 
   digitalWrite(MCU_SIM_EN_PIN, LOW);
   digitalWrite(MODEM_DTR, HIGH);
   gpio_hold_en(static_cast<gpio_num_t>(MCU_SIM_EN_PIN));
   gpio_hold_en(static_cast<gpio_num_t>(MODEM_DTR));
+  gpio_hold_en(static_cast<gpio_num_t>(MCU_LED));
+  gpio_hold_en(static_cast<gpio_num_t>(RELAY_LOCK_PIN));
+  gpio_hold_en(static_cast<gpio_num_t>(RELAY_LIGHT_PIN));
+  gpio_hold_en(static_cast<gpio_num_t>(RELAY_SPEAKER_PIN));
+  gpio_hold_en(static_cast<gpio_num_t>(RELAY_GEOFENCE_PIN));
   gpio_deep_sleep_hold_en();
 #else
-  // Cấp nguồn qua VIN: cắt nguồn hoàn toàn Buck SIM qua GPIO2 (SIM-PWR-EN = LOW).
+  // Cấp nguồn qua VIN: tắt modem sạch rồi cắt nguồn hoàn toàn Buck SIM qua GPIO2 = LOW.
+  modem.sendAT("+QPOWD=1");
+  if (modem.waitResponse(1000L) == 1) {
+    modem.waitResponse(2500L, GF("POWERED DOWN"));
+  }
+  simSerial.flush();
+  simSerial.end();
+  pinMode(MCU_SIM_TX_PIN, INPUT);
+  pinMode(MCU_SIM_RX_PIN, INPUT);
+
   digitalWrite(MODEM_DTR, LOW);
   digitalWrite(MCU_SIM_EN_PIN, LOW);
   gpio_hold_en(static_cast<gpio_num_t>(MCU_SIM_EN_PIN));
+  gpio_hold_en(static_cast<gpio_num_t>(MODEM_DTR));
+  gpio_hold_en(static_cast<gpio_num_t>(MCU_LED));
+  gpio_hold_en(static_cast<gpio_num_t>(RELAY_LOCK_PIN));
+  gpio_hold_en(static_cast<gpio_num_t>(RELAY_LIGHT_PIN));
+  gpio_hold_en(static_cast<gpio_num_t>(RELAY_SPEAKER_PIN));
+  gpio_hold_en(static_cast<gpio_num_t>(RELAY_GEOFENCE_PIN));
   gpio_deep_sleep_hold_en();
 #endif
 
@@ -708,8 +772,40 @@ void enterNightDeepSleep(uint32_t sleepSeconds) {
   delay(100);
 
   uint64_t sleepUs = static_cast<uint64_t>(sleepSeconds) * 1000000ULL;
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   esp_sleep_enable_timer_wakeup(sleepUs);
   esp_deep_sleep_start();
+}
+
+void maybeSleepIfOfflineInNightWindow() {
+  if (!wokeFromDeepSleep || isBikeUnlocked || speakerActive ||
+      findSirenEnabled || BleSerial.hasClient()) {
+    return;
+  }
+  uint32_t estNow = estimatedCurrentEpoch();
+  if (estNow < MIN_VALID_EPOCH || rtcSleepUntilEpoch <= estNow + 120UL) {
+    return;
+  }
+  uint32_t remainingNight = rtcSleepUntilEpoch - estNow;
+  uint32_t retrySleep = remainingNight > 1800UL ? 1800UL : remainingNight;
+  if (rtcConsecutiveOfflineWakes < 255) {
+    ++rtcConsecutiveOfflineWakes;
+  }
+  BleSerial.println(">> MAT SONG TRONG KHUNG NGU DEM: Quay lai Deep Sleep de chong dot ac quy");
+  enterNightDeepSleep(retrySleep, rtcSleepUntilEpoch);
+}
+
+unsigned long currentModemRetryIntervalMs() {
+  if (isBikeUnlocked) {
+    return MODEM_RETRY_INTERVAL_MS;  // Đang có khách thuê: thử lại nhanh mỗi 30s
+  }
+  if (consecutiveModemFailures <= 1) {
+    return 30000UL;   // Lần 1: 30 giây
+  }
+  if (consecutiveModemFailures == 2) {
+    return 120000UL;  // Lần 2: 2 phút
+  }
+  return 300000UL;    // Lần 3: 5 phút (lần 4+ vào Deep Sleep 10–15 phút)
 }
 
 void setupModem() {
@@ -800,6 +896,15 @@ void setupModem() {
   }
   updateLocalRentalState();
 
+  // Khóa chỉ quét mạng LTE (VN đã tắt 2G và đang tắt 3G) để bám sóng nhanh gấp 2-3 lần;
+  // nếu thất bại nhiều lần thì tự mở lại chế độ tự động (0).
+  if (modemSetupAttempts < 3) {
+    modem.sendAT("+QCFG=\"nwscanmode\",3,1");
+  } else {
+    modem.sendAT("+QCFG=\"nwscanmode\",0,1");
+  }
+  modem.waitResponse(2000L);
+
   BleSerial.println("Dang ket noi nha mang (co the mat 10-30s)...");
   bool networkOk = false;
   for (int attempt = 0; attempt < 6 && !networkOk; ++attempt) {
@@ -834,9 +939,13 @@ void setupModem() {
   modemReady = true;
   gpsAvailable = true;
   modemSetupAttempts = 0;
+  consecutiveModemFailures = 0;
   consecutiveSyncFailures = 0;
-  // Bật GPS ban đầu nếu đang thuê hoặc trong cửa sổ 3 phút đầu ghi nhận vị trí đậu.
-  updateGpsPowerPolicy();
+  // Chỉ bật GPS ngay nếu xe đang thuê; nếu đang khóa thì chờ kết quả sync đầu tiên
+  // xác nhận không phải giờ ngủ đêm rồi mới bật GPS để tiết kiệm ắc quy.
+  if (isBikeUnlocked) {
+    updateGpsPowerPolicy();
+  }
   // Tắt đèn LED onboard ESP32 sau khi khởi động xong để tiết kiệm pin.
   digitalWrite(MCU_LED, LOW);
   // Đồng bộ ngay ở vòng lặp đầu tiên sau khi có 4G.
@@ -1128,7 +1237,7 @@ bool syncWithServer() {
   }
 
   String body = extractHttpBody(response);
-  StaticJsonDocument<768> doc;
+  StaticJsonDocument<1024> doc;
   DeserializationError error = deserializeJson(doc, body);
 
   if (error) {
@@ -1344,14 +1453,24 @@ bool syncWithServer() {
   }
 
   // Cập nhật chu kỳ đồng bộ và cấu hình GPS từ server Django.
+  rtcConsecutiveOfflineWakes = 0;
   if (doc["sync_interval"].is<int>() || doc["sync_interval"].is<long>()) {
     long intervalSec = doc["sync_interval"].as<long>();
     if (intervalSec < 5) intervalSec = 5;
-    if (intervalSec > 60) intervalSec = 60;
+    if (intervalSec > 180) intervalSec = 180;
     syncIntervalMs = static_cast<unsigned long>(intervalSec) * 1000UL;
   }
   if (doc["gps_enabled"].is<bool>()) {
     serverWantsGps = doc["gps_enabled"].as<bool>();
+  }
+  if (doc["parked_gps_interval"].is<int>() || doc["parked_gps_interval"].is<long>()) {
+    long parkedMin = doc["parked_gps_interval"].as<long>();
+    if (parkedMin <= 0) {
+      parkedGpsIntervalMs = 0UL;
+    } else {
+      if (parkedMin > 1440) parkedMin = 1440;
+      parkedGpsIntervalMs = static_cast<unsigned long>(parkedMin) * 60000UL;
+    }
   }
 
   // Ghi nhận thời điểm chuyển sang trạng thái khóa để tắt GPS sau 3 phút.
@@ -1366,16 +1485,19 @@ bool syncWithServer() {
   if (doc["sleep_seconds"].is<int>() || doc["sleep_seconds"].is<long>()) {
     requestedSleepSec = doc["sleep_seconds"].as<long>();
   }
+  uint32_t sleepUntilEpoch = doc["sleep_until_epoch"] | 0UL;
   if (requestedSleepSec >= 60 &&
       !isBikeUnlocked &&
       !speakerActive &&
       !findSirenEnabled &&
       cmd == "NONE" &&
       pendingAckCommandId.length() == 0) {
-    if (requestedSleepSec > 3600) {
-      requestedSleepSec = 3600;
+    if (requestedSleepSec > 43200) {
+      requestedSleepSec = 43200;
     }
-    enterNightDeepSleep(static_cast<uint32_t>(requestedSleepSec));
+    enterNightDeepSleep(static_cast<uint32_t>(requestedSleepSec), sleepUntilEpoch);
+  } else if (requestedSleepSec == 0) {
+    rtcSleepUntilEpoch = 0;
   }
 
   updateGpsPowerPolicy();
@@ -1509,6 +1631,11 @@ void setup() {
   gpio_deep_sleep_hold_dis();
   gpio_hold_dis(static_cast<gpio_num_t>(MCU_SIM_EN_PIN));
   gpio_hold_dis(static_cast<gpio_num_t>(MODEM_DTR));
+  gpio_hold_dis(static_cast<gpio_num_t>(MCU_LED));
+  gpio_hold_dis(static_cast<gpio_num_t>(RELAY_LOCK_PIN));
+  gpio_hold_dis(static_cast<gpio_num_t>(RELAY_LIGHT_PIN));
+  gpio_hold_dis(static_cast<gpio_num_t>(RELAY_SPEAKER_PIN));
+  gpio_hold_dis(static_cast<gpio_num_t>(RELAY_GEOFENCE_PIN));
   // Hạ xung CPU xuống 80MHz (APB vẫn giữ 80MHz, UART0/BLE/USB hoạt động bình thường).
   setCpuFrequencyMhz(80);
 
@@ -1518,11 +1645,13 @@ void setup() {
   Serial.begin(115200);
   // Khi thức dậy kiểm tra định kỳ trong đêm từ Deep Sleep thì không bật BLE để tiết kiệm pin tối đa.
   if (!wokeFromDeepSleep) {
+    bleAutoOffMs = BLE_AUTO_OFF_MS;
     BleSerial.begin(115200);
   }
   delay(10);
 
-  // Khởi tạo trạng thái Relay và SIM-PWR-EN ngay lập tức.
+  // Khởi tạo trạng thái Relay, nút USER/GPIO9 và SIM-PWR-EN ngay lập tức.
+  pinMode(MCU_BOOT_BUTTON_PIN, INPUT_PULLUP);
   pinMode(MCU_SIM_EN_PIN, OUTPUT);
 #if TDM2421_POWER_VIA_VBAT
   digitalWrite(MCU_SIM_EN_PIN, LOW);
@@ -1561,6 +1690,10 @@ void setup() {
 
   // Kết nối 4G để gọi API HTTPS
   setupModem();
+  if (!modemReady) {
+    consecutiveModemFailures = 1;
+    maybeSleepIfOfflineInNightWindow();
+  }
 }
 
 void triggerRentalWarningIfDue() {
@@ -1600,9 +1733,24 @@ void updateLocalRentalState() {
   }
 }
 
+void handleBootButtonBleToggle() {
+  if (BleSerial.isActive() || digitalRead(MCU_BOOT_BUTTON_PIN) != LOW) {
+    return;
+  }
+  vTaskDelay(pdMS_TO_TICKS(50));
+  if (digitalRead(MCU_BOOT_BUTTON_PIN) == LOW) {
+    bleAutoOffMs = BLE_MANUAL_ON_MS;
+    BleSerial.begin(115200);
+    digitalWrite(MCU_LED, HIGH);
+    vTaskDelay(pdMS_TO_TICKS(200));
+    digitalWrite(MCU_LED, LOW);
+    BleSerial.println("BLE: Da bat lai bang nut USER/GPIO9 (5 phut)");
+  }
+}
+
 void maybeEnterIdleLightSleep() {
-  // Chỉ vào Light Sleep sau khi BLE đã tắt (sau 5 phút đầu khởi động), loa không kêu và modem đang sẵn sàng.
-  // Điều này giữ cổng USB CDC và BLE 100% ổn định trong 5 phút đầu debug/nạp code.
+  // Chỉ vào Light Sleep sau khi BLE đã tắt, loa không kêu và modem đang sẵn sàng.
+  // Giữ cổng USB CDC và BLE 100% ổn định trong giai đoạn debug/nạp code.
   if (BleSerial.isActive() || speakerActive || !modemReady) {
     return;
   }
@@ -1640,8 +1788,9 @@ void maybeEnterIdleLightSleep() {
   if (sleepMs < 1000UL) {
     return;
   }
-  if (sleepMs > 15000UL) {
-    sleepMs = 15000UL;
+  unsigned long maxChunkMs = isBikeUnlocked ? 15000UL : 60000UL;
+  if (sleepMs > maxChunkMs) {
+    sleepMs = maxChunkMs;
   }
 
   // Đảm bảo modem đã kéo DTR=HIGH trước khi ESP32 vào Light Sleep (giữ nguyên trạng thái mọi relay).
@@ -1649,10 +1798,21 @@ void maybeEnterIdleLightSleep() {
   Serial.flush();
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sleepMs) * 1000ULL);
+  bool gpioWakeArmed = (digitalRead(MCU_BOOT_BUTTON_PIN) == HIGH);
+  if (gpioWakeArmed) {
+    gpio_wakeup_enable(static_cast<gpio_num_t>(MCU_BOOT_BUTTON_PIN), GPIO_INTR_LOW_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
+  }
   esp_light_sleep_start();
+  if (gpioWakeArmed) {
+    gpio_wakeup_disable(static_cast<gpio_num_t>(MCU_BOOT_BUTTON_PIN));
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+  }
 }
 
 void loop() {
+  handleBootButtonBleToggle();
+
   if (BleSerial.isActive()) {
     if (static_cast<long>(millis() - lastBleHeartbeatMillis) >= 5000) {
       lastBleHeartbeatMillis = millis();
@@ -1660,19 +1820,33 @@ void loop() {
     }
     if (!BleSerial.hasClient() &&
         static_cast<long>(millis() - BleSerial.startedAtMillis()) >=
-            static_cast<long>(BLE_AUTO_OFF_MS)) {
+            static_cast<long>(bleAutoOffMs)) {
       BleSerial.shutdown();
     }
   }
 
   updateLocalRentalState();
 
-  // Tự động thử khởi động lại modem nếu khởi tạo ban đầu thất bại hoặc mất kết nối kéo dài
+  // Tự động thử kết nối lại modem theo Exponential Backoff để tránh đốt cạn ắc quy khi mất sóng kéo dài
   if (!modemReady) {
     if (static_cast<long>(millis() - lastModemRetryMillis) >=
-        static_cast<long>(MODEM_RETRY_INTERVAL_MS)) {
+        static_cast<long>(currentModemRetryIntervalMs())) {
       BleSerial.println("Modem chua san sang: thu ket noi lai 4G...");
       setupModem();
+      if (!modemReady) {
+        ++consecutiveModemFailures;
+        maybeSleepIfOfflineInNightWindow();
+        if (!isBikeUnlocked && !speakerActive && !findSirenEnabled &&
+            !BleSerial.hasClient() &&
+            consecutiveModemFailures >= MAX_MODEM_FAILURES_BEFORE_OFFLINE_SLEEP) {
+          if (rtcConsecutiveOfflineWakes < 255) {
+            ++rtcConsecutiveOfflineWakes;
+          }
+          uint32_t offlineSleepSec = rtcConsecutiveOfflineWakes >= 3 ? 900UL : 600UL;
+          BleSerial.println(">> MAT SONG 4G KEO DAI: Dua modem ve CFUN=0 & Deep Sleep tam thoi");
+          enterNightDeepSleep(offlineSleepSec, rtcSleepUntilEpoch);
+        }
+      }
     }
     vTaskDelay(pdMS_TO_TICKS(50));
     return;
@@ -1685,6 +1859,9 @@ void loop() {
       consecutiveSyncFailures = 0;
     } else {
       ++consecutiveSyncFailures;
+      if (consecutiveSyncFailures == 1) {
+        maybeSleepIfOfflineInNightWindow();
+      }
       if (consecutiveSyncFailures >= MAX_SYNC_FAILURES_BEFORE_RECONNECT) {
         BleSerial.println("Canh bao: Dong bo HTTPS loi nhieu lan, thu ket noi lai GPRS...");
         wakeModem();
@@ -1695,6 +1872,7 @@ void loop() {
           gpsAvailable = false;
           gpsPowered = false;
           consecutiveSyncFailures = 0;
+          ++consecutiveModemFailures;
           lastModemRetryMillis = millis();
           vTaskDelay(pdMS_TO_TICKS(50));
           return;

@@ -21,14 +21,19 @@ for old, new in replacements.items():
 
 seclevel_line = '      sendAT(GF("+QSSLCFG=\\"seclevel\\",1,0"));'
 ignore_time_line = '      sendAT(GF("+QSSLCFG=\\"ignorelocaltime\\",1,1"));'
+sni_line = '      sendAT(GF("+QSSLCFG=\\"sni\\",1,1"));'
+extra_lines = []
 if ignore_time_line not in source:
-    source = source.replace(
-        seclevel_line + "\n      if (waitResponse(5000L) != 1) return false;",
-        seclevel_line
-        + "\n      if (waitResponse(5000L) != 1) return false;\n"
-        + ignore_time_line
-        + "\n      if (waitResponse(5000L) != 1) return false;",
+    extra_lines.append(
+        ignore_time_line + "\n      if (waitResponse(5000L) != 1) return false;"
     )
+if '+QSSLCFG=\\"sni\\",1,1' not in source:
+    extra_lines.append(
+        sni_line + "\n      if (waitResponse(5000L) != 1) return false;"
+    )
+if extra_lines:
+    target = seclevel_line + "\n      if (waitResponse(5000L) != 1) return false;"
+    source = source.replace(target, target + "\n" + "\n".join(extra_lines), 1)
 
 required = (
     '+QSSLCFG=\\"sslversion\\",1,3',
