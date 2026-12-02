@@ -137,7 +137,7 @@ BleLogSerial BleSerial;
 
 // 1 = Cấp nguồn qua VBAT + GND (3.8-4.2V): giữ GPIO2=LOW, ngủ đêm dùng AT+CFUN=0 + AT+QSCLK=1 + giữ DTR(GPIO0)=HIGH.
 // 0 = Cấp nguồn qua VIN/USB (5-12V): điều khiển nguồn Buck SIM onboard bằng GPIO2=HIGH/LOW.
-#define TDM2421_POWER_VIA_VBAT 1
+#define TDM2421_POWER_VIA_VBAT 0
 
 #define RELAY_LOCK_PIN    4    // Relay 1: Khóa/nguồn xe trong thời gian thuê
 #define RELAY_LIGHT_PIN   5    // Relay 2: Đèn xe
@@ -1843,7 +1843,7 @@ void loop() {
             ++rtcConsecutiveOfflineWakes;
           }
           uint32_t offlineSleepSec = rtcConsecutiveOfflineWakes >= 3 ? 900UL : 600UL;
-          BleSerial.println(">> MAT SONG 4G KEO DAI: Dua modem ve CFUN=0 & Deep Sleep tam thoi");
+          BleSerial.println(">> MAT SONG 4G KEO DAI: Tat modem & Deep Sleep tam thoi");
           enterNightDeepSleep(offlineSleepSec, rtcSleepUntilEpoch);
         }
       }
